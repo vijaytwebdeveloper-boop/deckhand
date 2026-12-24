@@ -6,6 +6,8 @@ console.log(`starting ${c.version}`);
 if (c.crash) { console.log("cannot find DATABASE_URL"); process.exit(1); }
 // Like PGlite: a second process on the same folder is an error.
 for (const v of c.volumes) fs.writeFileSync(path.join(process.env.FAKE_HOME, "volumes", v, "lock"), "", { flag: "wx" });
+// Ends with the test or demo that started it, also when that was killed.
+setInterval(() => { try { process.kill(Number(process.env.FAKE_OWNER), 0); } catch { process.exit(); } }, 2000);
 const begun = Date.now();
 http.createServer((req, res) => {
   const ready = Date.now() - begun > (c.warmUp ?? 0);

@@ -5,7 +5,7 @@ import path from "node:path";
 export const dataDir = path.resolve(process.env.DATA_DIR || "data");
 fs.mkdirSync(path.join(dataDir, "logs"), { recursive: true, mode: 0o700 });
 
-const db = new DatabaseSync(path.join(dataDir, "deckhand.db"));
+export const db = new DatabaseSync(path.join(dataDir, "deckhand.db"));
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
@@ -28,8 +28,36 @@ db.exec(`
     commit_sha TEXT, commit_message TEXT, image TEXT, rollback_of INTEGER, error TEXT,
     created INTEGER NOT NULL, started INTEGER, finished INTEGER
   );
+  CREATE TABLE IF NOT EXISTS source (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, url TEXT NOT NULL, token TEXT NOT NULL,
+    account TEXT NOT NULL, expires INTEGER, error TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS schedule (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, app_id INTEGER NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, name TEXT NOT NULL, cron TEXT NOT NULL, command TEXT NOT NULL, keep INTEGER NOT NULL, enabled INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS job (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, app_id INTEGER NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+    schedule_id INTEGER REFERENCES schedule(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL, status TEXT NOT NULL, command TEXT, output TEXT, file TEXT, size INTEGER, remote TEXT,
+    created INTEGER NOT NULL, finished INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS job_app ON job(app_id, id);
+  CREATE TABLE IF NOT EXISTS channel (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, config TEXT NOT NULL,
+    success INTEGER NOT NULL, enabled INTEGER NOT NULL, error TEXT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS deployment_app ON deployment(app_id, id);
 `);
+
+// Columns added after the first version.
+for (const [table, column, type] of [
+  ["app", "source_id", "INTEGER"], ["app", "live_config", "TEXT"], ["app", "expected_env", "TEXT NOT NULL DEFAULT '[]'"],
+  ["deployment", "build_key", "TEXT"], ["deployment", "fresh", "INTEGER NOT NULL DEFAULT 0"], ["deployment", "diagnosis", "TEXT"],
+]) {
+  if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+}
 
 const cache = new Map();
 const stmt = (sql) => cache.get(sql) ?? cache.set(sql, db.prepare(sql)).get(sql);

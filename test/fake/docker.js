@@ -16,7 +16,7 @@ const imageFile = (i) => at("images", encodeURIComponent(i));
 
 async function start(c) {
   const out = fs.openSync(at("containers", `${c.name}.log`), "a");
-  const p = spawn(process.execPath, [path.join(import.meta.dirname, "app.js"), JSON.stringify(c)], { detached: true, stdio: ["ignore", out, out], windowsHide: true, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, FAKE_HOME: home } });
+  const p = spawn(process.execPath, [path.join(import.meta.dirname, "app.js"), JSON.stringify(c)], { detached: true, stdio: ["ignore", out, out], windowsHide: true, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, FAKE_HOME: home, FAKE_OWNER: process.env.FAKE_OWNER } });
   p.unref();
   fs.writeFileSync(cfile(c.name), JSON.stringify({ ...c, pid: p.pid }));
 }
@@ -36,8 +36,30 @@ if (cmd === "buildx") {
   const secret = fs.readFileSync(opts("--secret")[0].split("src=")[1], "utf8");
   fs.writeFileSync(imageFile(opts("--tag")[0]), JSON.stringify({ ...app, secret, buildArgs: opts("--build-arg").map((k) => [k, process.env[k]]) }));
 } else if (cmd === "pull") { fs.writeFileSync(imageFile(`${args.at(-1).split(":")[0]}@sha256:abc`), "{}");
-} else if (cmd === "image" && sub === "inspect") { console.log(JSON.stringify([`${args.at(-1).split(":")[0]}@sha256:abc`]));
+} else if (cmd === "image" && sub === "inspect") { if (args.at(-1).startsWith("deckhand/") && !fs.existsSync(imageFile(args.at(-1)))) die("No such image"); console.log(JSON.stringify([`${args.at(-1).split(":")[0]}@sha256:abc`]));
 } else if (cmd === "image" && sub === "rm") { fs.rmSync(imageFile(args[2]));
+} else if (cmd === "run" && args.includes("--volumes-from")) {
+  // The copy of persistent folders, as JSON inside gzip.
+  const [name, ro] = opts("--volumes-from")[0].split(":"), c = container(name), zlib = await import("node:zlib");
+  const files = (v) => fs.readdirSync(at("volumes", v)).filter((f) => f !== "lock");
+  if (ro) {
+    if (alive(c.pid) && !fs.existsSync(at("paused"))) die("the files change while they are copied");
+    process.stdout.write(zlib.gzipSync(JSON.stringify(c.volumes.map((v) => files(v).map((f) => [v, f, fs.readFileSync(at("volumes", v, f), "utf8")])))));
+  } else {
+    if (alive(c.pid)) die("the app still runs");
+    const data = JSON.parse(zlib.gunzipSync(fs.readFileSync(0)));
+    for (const v of c.volumes) for (const f of files(v)) fs.rmSync(at("volumes", v, f));
+    for (const [v, f, text] of data.flat()) fs.writeFileSync(at("volumes", v, f), text);
+  }
+} else if (cmd === "pause") { container(sub); fs.writeFileSync(at("paused"), "");
+} else if (cmd === "unpause") { if (!fs.existsSync(at("paused"))) die("not paused"); fs.rmSync(at("paused"));
+} else if (cmd === "exec" && args.at(-2) === "-c") {
+  const c = container(args.at(-4)), line = args.at(-1), db = () => at("volumes", c.volumes[0], "rows");
+  if (!alive(c.pid)) die("container is not running");
+  if (line.includes("pg_dump")) { if (fs.existsSync(at("dump-broken"))) { process.stdout.write("half a dump that is long enough"); die("connection refused"); } process.stdout.write(`PGDMP ${fs.readFileSync(db(), "utf8")}`); }
+  else if (line.includes("pg_restore")) fs.writeFileSync(db(), fs.readFileSync(0, "utf8").slice(6));
+  else if (line.startsWith("echo ")) console.log(line.slice(5));
+  else { console.error("no such command"); process.exit(3); }
 } else if (cmd === "run") {
   const name = opts("--name")[0], image = args.at(-1);
   if (!fs.existsSync(imageFile(image))) die(`No such image: ${image}`);

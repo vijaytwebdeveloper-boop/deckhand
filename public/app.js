@@ -1,4 +1,7 @@
 const root = document.getElementById("root");
+// White unless dark was chosen here. Storage can be blocked by the browser; then the choice lasts until the page is closed.
+const theme = (dark) => { document.documentElement.dataset.theme = dark ? "dark" : "light"; };
+try { theme(localStorage.getItem("theme") === "dark"); } catch { theme(false); }
 
 /** Text always goes in as text, never as HTML: names, logs and commit messages come from outside. */
 function h(tag, props, ...children) {
@@ -14,18 +17,19 @@ function h(tag, props, ...children) {
 }
 
 let toastTimer;
-function toast(message, error) {
+/** link: where to read more. Failures stay until closed or replaced. */
+function toast(message, error, link) {
   const t = document.getElementById("toast");
-  t.textContent = message;
+  t.replaceChildren(message, ...(link ? [" ", h("a", { href: link, onclick: () => { t.className = ""; } }, "Show")] : []), ...(error ? [h("button", { "aria-label": "Close", onclick: () => { t.className = ""; } }, "×")] : []));
   t.className = `show ${error ? "error" : ""}`;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.className = ""; }, error ? 8000 : 3000);
+  if (!error) toastTimer = setTimeout(() => { t.className = ""; }, 4000);
 }
 
 async function api(path, body) {
   const res = await fetch(`/api${path}`, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const data = await res.json().catch(() => ({ error: `The panel answered with status ${res.status}` }));
-  if (res.status === 401 && !["/login", "/setup"].includes(path)) { show(); throw new Error("Sign in again"); }
+  if (res.status === 401 && path !== "/me" && !["/login", "/setup"].includes(path)) { disconnect(); show(); throw new Error("Sign in again"); }
   if (!res.ok) throw new Error(data.error);
   return data;
 }
@@ -42,6 +46,7 @@ const ago = (t) => {
   const s = Math.round((Date.now() - t) / 1000);
   return s < 60 ? "just now" : s < 3600 ? `${Math.floor(s / 60)} min ago` : s < 86400 ? `${Math.floor(s / 3600)} h ago` : new Date(t).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 };
+const took = (d) => { const s = Math.max(0, Math.round((d.finished - d.started) / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
 const gb = (n) => `${(n / 1e9).toFixed(1)} GB`;
 const label = { queued: ["wait", "Waiting"], running: ["wait", "Deploying"], live: ["ok", "Succeeded"], failed: ["bad", "Failed"], cancelled: ["dim", "Cancelled"] };
 const status = ([cls, text]) => h("span", { class: `status ${cls}` }, text);
@@ -51,42 +56,98 @@ function appStatus(a, runtime) {
   if (!a.container) return a.last?.status === "failed" ? ["bad", "First deployment failed"] : ["dim", "Not deployed"];
   if (a.stopped) return ["dim", "Stopped"];
   if (runtime === undefined) return ["dim", "Deployed"];
+  if (runtime?.state === "paused") return ["wait", "Copying data"];
   return runtime?.state === "running" ? ["ok", "Running"] : ["bad", runtime ? `Not running (${runtime.state})` : "Container missing"];
 }
 const links = (domains) => domains.split(", ").filter(Boolean).map((d) => (d.startsWith("http://") ? d : `https://${d}`));
 
+// ---- live updates ----
+// The server says that something changed; the open page then updates the parts that show it. Forms are never touched.
+let events, page = {}, updating = false, again = false;
+async function refresh() {
+  if (updating) { again = true; return; }
+  updating = true;
+  const mine = page;
+  try { await Promise.all([badge(), page.change?.()]); } catch { /* the connection notice covers it */ }
+  updating = false;
+  if (again) { again = false; if (mine === page) refresh(); }
+}
+function connect() {
+  if (events) return;
+  let lost = false;
+  events = new EventSource("/api/events");
+  events.addEventListener("hello", () => { document.getElementById("offline").hidden = true; if (lost) { lost = false; toast("Connected again"); } refresh(); page.log?.(); });
+  events.addEventListener("change", refresh);
+  events.addEventListener("log", (e) => page.log?.(JSON.parse(e.data).id));
+  events.addEventListener("notice", (e) => { const n = JSON.parse(e.data); if (location.hash !== n.link) toast(n.text, n.kind === "bad", n.link); });
+  events.onerror = () => {
+    lost = true;
+    document.getElementById("offline").hidden = false;
+    // The browser retries by itself, except when the server refused: then the session may have ended.
+    if (events?.readyState === EventSource.CLOSED) { disconnect(); setTimeout(() => api("/me").then((me) => { if (me.signedIn) connect(); else show(); }, connect), 2000); }
+  };
+}
+function disconnect() { events?.close(); events = null; }
+
+async function badge() {
+  const o = await api("/overview");
+  const n = document.getElementById("errors");
+  if (n) { n.textContent = o.openErrors || ""; n.hidden = !o.openErrors; }
+}
 // ---- pages ----
-let timer, shown = 0;
-const every = (ms, fn) => {
-  const mine = shown;
-  const tick = async () => { if (mine !== shown) return; await fn().catch(() => {}); if (mine === shown) timer = setTimeout(tick, ms); };
-  timer = setTimeout(tick, ms);
-};
+/** Every opened page gets its own object; only the current one is updated. */
+class Page {
+  /** Repeats while this page is open and visible. */
+  every(ms, fn) {
+    const tick = async () => { if (this !== page) return; if (!document.hidden) await fn().catch(() => {}); if (this === page) setTimeout(tick, ms); };
+    setTimeout(tick, ms);
+  }
+}
 
 async function show() {
-  clearTimeout(timer);
-  const mine = ++shown;
+  const p = page = new Page();
   try {
-    const me = await api("/me");
-    const [, page, id, tab] = /^#\/(\w+)?(?:\/(\d+))?(?:\/(\w+))?/.exec(location.hash) ?? [];
-    const view = !me.signedIn ? await signIn(me.setup)
-      : page === "new" ? layout(await newApp())
-      : page === "app" ? layout(await appPage(Number(id), tab ?? "deployments"))
-      : page === "deployment" ? layout(await deploymentPage(Number(id)))
-      : layout(await home());
-    if (mine === shown) root.replaceChildren(view);
+    const me = events ? { signedIn: true } : await api("/me");
+    if (!me.signedIn) disconnect();
+    const [, name, id, tab] = /^#\/(\w+)?(?:\/(\d+))?(?:\/(\w+))?/.exec(location.hash) ?? [];
+    const content = !me.signedIn ? await signIn(me.setup)
+      : name === "new" ? await newApp()
+      : name === "integrations" ? await (tab === "storage" ? storagePage() : tab === "notifications" ? notifications(p) : integrations(p))
+      : name === "source" ? await sourcePage(Number(id) || null)
+      : name === "errors" ? await errorsPage(p)
+      : name === "app" ? await appPage(p, Number(id), tab ?? "deployments")
+      : name === "deployment" ? await deploymentPage(p, Number(id))
+      : await home(p);
+    if (p !== page) return;
+    root.replaceChildren(me.signedIn ? layout(content) : content);
+    if (me.signedIn) { if (events) badge().catch(() => {}); else connect(); }
   } catch (e) {
-    if (mine === shown) root.replaceChildren(layout([h("div", { class: "card notice" }, h("p", null, e.message), h("a", { href: "#/" }, "Back to apps"))]));
+    if (p === page) root.replaceChildren(layout([h("div", { class: "card notice" }, h("p", null, e.message), h("a", { href: "#/" }, "Back to apps"))]));
   }
 }
 addEventListener("hashchange", () => { show(); scrollTo(0, 0); });
 const go = (hash) => { if (location.hash === hash) show(); else location.hash = hash; };
+/** Redraws only when the data is different, so focus and selection stay. */
+const painter = (paint) => { let last; return (data) => { const now = JSON.stringify(data); if (now !== last) { last = now; paint(data); } }; };
 
-const layout = (content) => h("div", null,
-  h("header", null, h("div", null, h("a", { class: "brand", href: "#/" }, h("img", { src: "/icon.svg", alt: "" }), "Deckhand"),
-    h("a", { class: "button primary", href: "#/new" }, "New app"),
-    h("button", { onclick: act(async () => { await api("/logout", {}); show(); }) }, "Sign out"))),
-  h("main", null, content));
+function layout(content) {
+  const [, name = "", tab = ""] = /^#\/(\w+)?(?:\/\d+)?(?:\/(\w+))?/.exec(location.hash) ?? [];
+  const here = name === "integrations" ? tab || "sources" : name === "source" ? "sources" : name === "errors" || name === "new" ? name : "apps";
+  const item = (key, href, text, extra) => h("a", { href, "aria-current": here === key ? "page" : null, onclick: () => open(false) }, text, extra);
+  const menu = h("button", { class: "menu", "aria-expanded": "false", "aria-controls": "side", onclick: () => open(!side.classList.contains("open")) }, "Menu");
+  const open = (yes) => { side.classList.toggle("open", yes); menu.setAttribute("aria-expanded", yes); };
+  const isDark = () => document.documentElement.dataset.theme === "dark";
+  const look = h("button", { onclick: () => { const dark = !isDark(); theme(dark); try { localStorage.setItem("theme", dark ? "dark" : "light"); } catch { /* lasts until closed */ } look.textContent = dark ? "White theme" : "Dark theme"; } }, isDark() ? "White theme" : "Dark theme");
+  const side = h("aside", { id: "side" }, h("div", { class: "top" }, h("a", { class: "brand", href: "#/" }, h("img", { src: "/icon.svg", alt: "" }), "Deckhand"), menu),
+    h("nav", { "aria-label": "Main" }, h("a", { class: "button primary", href: "#/new", "aria-current": here === "new" ? "page" : null }, "New app"),
+      item("apps", "#/", "Apps"), item("errors", "#/errors", "Errors", h("span", { id: "errors", class: "count", hidden: true })),
+      h("p", null, "Integrations"), item("sources", "#/integrations", "Sources"), item("storage", "#/integrations/storage", "Backup storage"), item("notifications", "#/integrations/notifications", "Notifications")),
+    h("div", { class: "foot" }, look, h("button", { onclick: act(async () => { await api("/logout", {}); disconnect(); show(); }) }, "Sign out")));
+  return h("div", { class: "shell" }, side, h("main", null, content));
+}
+/** A list with column titles, where the whole row is a link. */
+const linkTable = (titles, rows, none) => h("div", { class: "card apps" }, h("div", { class: "titles", "aria-hidden": "true" }, titles.map((t) => h("span", null, t))),
+  rows.length ? h("ul", { class: "apps" }, rows.map(([href, name, ...cells]) => h("li", null, h("a", { href }, h("b", { class: "cut" }, name), cells)))) : h("p", { class: "none dim" }, none));
 
 async function signIn(setup) {
   return h("div", { class: "login" }, h("form", { class: "card", onsubmit: act(async (e) => {
@@ -99,21 +160,28 @@ async function signIn(setup) {
   h("button", { class: "primary" }, setup ? "Finish setup" : "Sign in")));
 }
 
-async function home() {
-  const box = h("div", { class: "card apps" }), server = h("section", { class: "card", "aria-label": "Server" }), alert = h("div");
-  const fill = async () => {
-    const o = await api("/overview");
-    alert.replaceChildren(...(o.server.dockerError ? [h("div", { class: "card notice" }, h("b", null, "Docker is not reachable. "), o.server.dockerError)] : []));
-    box.replaceChildren(o.apps.length ? h("ul", { class: "apps" }, o.apps.map((a) => h("li", null, h("a", { href: `#/app/${a.id}` },
-      h("b", { class: "cut" }, a.name), h("span", { class: "dim cut where" }, a.domains || a.image || a.repo.replace("https://", "")), status(appStatus(a, a.runtime))))))
+async function home(p) {
+  let apps = [];
+  const box = h("div"), search = h("input", { type: "search", placeholder: "Search apps", "aria-label": "Search apps", oninput: () => list() }), server = h("section", { class: "card", "aria-label": "Server" }), alert = h("div");
+  const from = (a) => a.image || a.repo.replace(/^https:\/\/[^/]+\//, "");
+  const list = () => {
+    const found = apps.filter((a) => `${a.name} ${a.domains} ${from(a)}`.toLowerCase().includes(search.value.trim().toLowerCase()));
+    search.hidden = !apps.length;
+    box.replaceChildren(apps.length ? linkTable(["Name", "Address", "Source", "Status"], found.map((a) => [`#/app/${a.id}`, a.name, h("span", { class: "dim cut where" }, a.domains || "Private"), h("span", { class: "dim cut extra" }, from(a)), status(appStatus(a, a.runtime))]), "Nothing found.")
       : h("div", { class: "card" }, h("h2", null, "No apps yet"), h("p", { class: "dim" }, "Deploy a Git repository, a Docker image or a database."), h("a", { class: "button primary", href: "#/new" }, "Add the first app")));
+  };
+  const drawApps = painter((x) => { apps = x; list(); });
+  const paint = painter((o) => {
+    alert.replaceChildren(...(o.server.dockerError ? [h("div", { class: "card notice" }, h("b", null, "Docker is not reachable. "), o.server.dockerError)] : []));
+    drawApps(o.apps);
     const m = (name, used, total, text) => h("div", null, h("div", { class: "row spread small" }, h("b", null, name), h("span", { class: "dim" }, text)), h("meter", { min: 0, max: total, high: total * 0.85, value: Math.min(used, total), "aria-label": name }));
     const s = o.server;
     server.replaceChildren(h("div", { class: "meters" }, m("Memory", ...s.memory, `${gb(s.memory[0])} of ${gb(s.memory[1])}`), m("Disk", ...s.disk, `${gb(s.disk[0])} of ${gb(s.disk[1])}`), m("Load", s.load, s.cpus, `${s.load.toFixed(2)} on ${s.cpus} CPU`)));
-  };
-  await fill();
-  every(5000, fill);
-  return [h("h1", null, "Apps"), alert, box, server];
+  });
+  paint(await api("/overview"));
+  p.change = async () => paint(await api("/overview"));
+  p.every(5000, async () => paint(await api("/overview")));
+  return [h("h1", null, "Apps"), alert, search, box, server];
 }
 
 const secret = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -125,16 +193,165 @@ const presets = {
   redis: ["Redis", () => ({ type: "image", name: "redis", image: "redis:8-alpine", port: 6379, mounts: "/data", hint: (n) => `redis://${n}:6379` })],
 };
 
-function fields(a, isNew) {
+const providers = {
+  github: { title: "GitHub", url: "https://github.com", make: () => "https://github.com/settings/personal-access-tokens/new?name=Deckhand&description=Deploys+with+Deckhand&contents=read&webhooks=write",
+    help: "Under Repository access choose the repositories. Under Permissions set Contents to Read-only, and Webhooks to Read and write if pushes should deploy by themselves." },
+  gitlab: { title: "GitLab", url: "https://gitlab.com", make: (u) => `${u}/-/user_settings/personal_access_tokens?name=Deckhand&scopes=read_api,read_repository`, help: "Tick read_api and read_repository." },
+  gitea: { title: "Gitea / Forgejo", url: "", make: (u) => `${u}/user/settings/applications`, help: "Allow reading for user and repository." },
+};
+function sourceStatus(s) {
+  if (s.error) return ["bad", s.error];
+  const days = s.expires && Math.floor((s.expires - Date.now()) / 86400_000);
+  return days != null && s.expires && days < 14 ? ["wait", days < 0 ? "Token expired" : `Token expires in ${days} days`] : ["ok", "Connected"];
+}
+
+async function integrations(p) {
+  const box = h("div"), search = h("input", { type: "search", placeholder: "Search sources", "aria-label": "Search sources", oninput: () => paint() });
+  let sources = [];
+  const paint = () => {
+    const found = sources.filter((s) => `${s.name} ${s.provider} ${s.account}`.toLowerCase().includes(search.value.trim().toLowerCase()));
+    search.hidden = !sources.length;
+    box.replaceChildren(!sources.length ? h("section", { class: "card" }, h("h2", null, "No sources yet"), h("p", { class: "dim" }, "Connect GitHub once. After that you pick repositories and branches from a list, private ones too."), h("a", { class: "button primary", href: "#/source" }, "Add GitHub"))
+      : linkTable(["Source", "Provider", "Account", "Status"], found.map((s) => [`#/source/${s.id}`, s.name, h("span", { class: "dim cut where" }, s.provider), h("span", { class: "dim cut extra" }, s.account), status(sourceStatus(s))]), "Nothing found."));
+  };
+  const draw = painter((list) => { sources = list; paint(); });
+  const fill = async () => draw((await api("/sources")).sources);
+  await fill();
+  p.change = fill;
+  // Shows an expired token without waiting for the daily check.
+  for (const s of sources) if (Date.now() - s.checked > 600_000) api(`/sources/${s.id}/check`, {}).catch(() => {});
+  return [h("div", { class: "row spread" }, h("h1", null, "Sources"), h("a", { class: "button primary", href: "#/source" }, "New source")), search, box];
+}
+
+const field = (name, title, help, props = {}) => h("label", null, title, h("input", { name, autocomplete: "off", ...props }), help && h("small", null, help));
+
+async function storagePage() {
+  const { storage: s, zone } = await api("/settings");
+  return [h("h1", null, "Backup storage"),
+    h("form", { class: "card", onsubmit: act(async (e) => { await api("/settings/storage", Object.fromEntries(new FormData(e.target))); toast("Works. New backups are also uploaded."); show(); }) },
+      h("div", { class: "row spread" }, h("h2", null, "S3 storage"), status(s ? ["ok", "Connected"] : ["dim", "Not connected"])),
+      h("p", { class: "dim" }, "Backups on the same server are lost together with it. Amazon S3, Cloudflare R2, Backblaze B2 and MinIO work."),
+      h("div", { class: "fields" }, field("endpoint", "Address", "Without the bucket", { required: true, type: "url", placeholder: "https://s3.eu-central-1.amazonaws.com", value: s?.endpoint ?? "" }), field("bucket", "Bucket", null, { required: true, value: s?.bucket ?? "" }), field("region", "Region", "For R2: auto", { placeholder: "us-east-1", value: s?.region ?? "" }),
+        field("key", "Access key", null, { required: true, value: s?.key ?? "" }), field("secret", "Secret key", s ? "Leave empty to keep the saved one" : "Stored encrypted", { type: "password", required: !s })),
+      h("div", { class: "row" }, h("button", { class: "primary" }, "Test and save"), s && h("button", { type: "button", class: "danger", onclick: act(async () => { if (!confirm("Stop uploading backups? Files already there stay, but Deckhand can no longer read them.")) return; await api("/settings/storage", { off: true }); show(); }) }, "Disconnect"))),
+    h("form", { class: "card", onsubmit: act(async (e) => { await api("/settings/zone", Object.fromEntries(new FormData(e.target))); toast("Saved"); }) }, h("h2", null, "Time zone of schedules"),
+      h("label", null, "Time zone", h("input", { name: "zone", required: true, list: "zones", value: zone }), h("datalist", { id: "zones" }, ["UTC", ...Intl.supportedValuesOf("timeZone")].map((z) => h("option", { value: z })))),
+      h("div", null, h("button", { class: "primary" }, "Save")))];
+}
+
+const channelKinds = {
+  discord: ["Discord", () => [field("url", "Webhook address", "Server settings > Integrations > Webhooks", { type: "password", required: true })]],
+  slack: ["Slack", () => [field("url", "Webhook address", "From an incoming webhook of a Slack app", { type: "password", required: true })]],
+  telegram: ["Telegram", () => [field("token", "Bot token", "From @BotFather", { type: "password", required: true }), field("chat", "Chat ID", null, { required: true })]],
+  email: ["E-mail (Resend)", () => [field("key", "Resend API key", null, { type: "password", required: true }), field("from", "Sender", "On a domain verified at Resend", { required: true }), field("to", "Recipients", "Separate with commas", { required: true })]],
+  webhook: ["Other address", () => [field("url", "Address", "Gets a POST request with JSON: text, kind, link", { type: "url", required: true })]],
+};
+async function notifications(p) {
+  const list = h("div"), extra = h("div", { class: "fields" }), pick = (k) => extra.replaceChildren(...channelKinds[k][1]());
+  const paint = painter((channels) => list.replaceChildren(channels.length ? h("section", { class: "card scroll" }, h("table", null, h("tbody", null, channels.map((c) => h("tr", null, h("td", null, h("b", null, c.name)), h("td", { class: "dim" }, channelKinds[c.kind][0], c.success ? "" : " · failures only"), h("td", null, status(c.error ? ["bad", c.error] : ["ok", "Working"])),
+    h("td", { class: "end" }, h("div", { class: "row end" }, h("button", { class: "small", onclick: act(async () => { await api(`/channels/${c.id}/test`, {}); toast("Sent"); fill(); }) }, "Send test"), h("button", { class: "small danger", onclick: act(async () => { await api(`/channels/${c.id}/delete`, {}); fill(); }) }, "Remove")))))))) : h("p", { class: "dim" }, "Get a message when a deployment fails, an app stops or a backup does not work.")));
+  const fill = async () => paint((await api("/settings")).channels);
+  await fill(); pick("discord");
+  p.change = fill;
+  return [h("h1", null, "Notifications"), list,
+    h("form", { class: "card", onsubmit: act(async (e) => { await api("/channels", { ...Object.fromEntries(new FormData(e.target)), success: e.target.elements.success.checked }); toast("Added. A test message was sent."); show(); }) }, h("h2", null, "Add a channel"),
+      h("div", { class: "fields" }, h("label", null, "Send to", h("select", { name: "kind", onchange: (e) => pick(e.target.value) }, Object.entries(channelKinds).map(([k, [name]]) => h("option", { value: k }, name)))), field("name", "Name", null, { required: true, maxlength: 60 })), extra,
+      h("label", { class: "check" }, h("input", { type: "checkbox", name: "success" }), "Also when something succeeds"),
+      h("div", null, h("button", { class: "primary" }, "Send a test and add")))];
+}
+
+let prefill = null;
+async function sourcePage(id) {
+  const s = id ? (await api("/sources")).sources.find((x) => x.id === id) : null;
+  if (id && !s) throw new Error("Source not found");
+  let kind = s?.kind ?? "github";
+  const url = h("input", { name: "url", type: "url", placeholder: "https://git.example.com", oninput: () => hint() }), name = h("input", { name: "name", required: true, maxlength: 60, autocomplete: "off", value: s?.name ?? "GitHub" });
+  const link = h("a", { class: "button", target: "_blank", rel: "noopener noreferrer" }), help = h("span", { class: "dim small" }), urlField = h("label", null, "Server address", url, h("small", null, "Change it only for your own server"));
+  const hint = () => {
+    const at = (s?.url ?? url.value.trim()).replace(/\/+$/, ""), k = providers[kind];
+    link.hidden = !/^https:\/\/[^/]+/.test(at);
+    if (!link.hidden) link.href = kind === "github" ? k.make().replace("https://github.com", at) : k.make(at);
+    link.textContent = `Create a token on ${k.title}`;
+    help.textContent = k.help;
+  };
+  const choose = (k) => { if (!s && (!name.value || Object.values(providers).some((x) => x.title === name.value))) name.value = providers[k].title; kind = k; url.value = providers[k].url; url.required = !providers[k].url; hint(); };
+  choose(kind);
+  const form = h("form", { class: "card", onsubmit: act(async (e) => {
+    const r = await api(s ? `/sources/${s.id}` : "/sources", { kind, ...Object.fromEntries(new FormData(e.target)) });
+    toast(s ? "Saved" : "Connected"); go(`#/source/${r.id}`);
+  }) },
+  !s && h("label", null, "Provider", h("select", { onchange: (e) => choose(e.target.value) }, Object.entries(providers).map(([k, x]) => h("option", { value: k }, x.title)))),
+  h("div", { class: "fields" }, h("label", null, "Name", name), !s && urlField),
+  h("label", null, "Access token", h("input", { name: "token", type: "password", autocomplete: "off", required: !s }), h("small", null, s ? "Leave empty to keep the saved one" : "Stored encrypted, and only sent to this server")),
+  h("div", { class: "row" }, link, help),
+  h("div", null, h("button", { class: "primary" }, s ? "Save" : "Connect")));
+  if (!s) return [h("div", null, h("p", { class: "small crumb" }, h("a", { href: "#/integrations" }, "Sources")), h("h1", null, "New source")), form];
+
+  const list = h("div", { class: "repos" }, h("p", { class: "dim" }, "Loading repositories…")), search = h("input", { type: "search", placeholder: "Search repositories", "aria-label": "Search repositories", oninput: () => paint() });
+  let repos = [];
+  const paint = () => {
+    const found = repos.filter((r) => r.name.toLowerCase().includes(search.value.trim().toLowerCase()));
+    list.replaceChildren(found.length ? h("table", null, h("tbody", null, found.slice(0, 50).map((r) => h("tr", null, h("td", null, r.name, r.private && h("span", { class: "dim small" }, " · private")), h("td", { class: "end" }, h("button", { class: "small", onclick: () => { prefill = { source_id: s.id, repo: r.url, branch: r.branch, name: appName(r.name) }; go("#/new"); } }, "Deploy")))))) : h("p", { class: "dim" }, repos.length ? "Nothing found." : "The token gives access to no repositories."),
+      ...(found.length > 50 ? [h("p", { class: "dim small" }, `${found.length - 50} more. Search to find them.`)] : []));
+  };
+  api(`/sources/${s.id}/repos`).then((r) => { repos = r.repos; paint(); }, (e) => list.replaceChildren(h("p", { class: "bad" }, e.message)));
+  return [
+    h("div", { class: "row spread" }, h("div", null, h("p", { class: "small crumb" }, h("a", { href: "#/integrations" }, "Sources")), h("h1", null, s.name), h("div", { class: "row small" }, status(sourceStatus(s)), h("span", { class: "dim" }, `${s.provider} · ${s.account} · used by ${s.apps} ${s.apps === 1 ? "app" : "apps"}`))),
+      h("button", { onclick: act(async () => { await api(`/sources/${s.id}/check`, {}); show(); }) }, "Check now")),
+    h("section", { class: "card stack" }, h("h2", null, "Repositories"), search, list), form,
+    h("div", null, h("button", { class: "danger", onclick: act(async () => { if (!confirm(`Remove the source ${s.name}? The token itself stays valid until you delete it at ${s.provider}.`)) return; await api(`/sources/${s.id}/delete`, {}); toast("Removed"); go("#/integrations"); }) }, "Remove source")),
+  ];
+}
+const appName = (repo) => repo.split("/").at(-1).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+|-+$/g, "").slice(0, 40).replace(/-+$/, "");
+
+/** Source, repository and branch. With a source, both are picked from what it offers. */
+function gitFields(a, sources, input) {
+  const repoList = h("datalist", { id: "repo-list" }), branchList = h("datalist", { id: "branch-list" });
+  const repo = input("repo", "Repository", null, { required: true, type: "url", placeholder: "https://github.com/you/project", list: "repo-list" });
+  const branch = input("branch", "Branch", null, { required: true, list: "branch-list" });
+  const token = input("git_token", "Access token", a.has_token ? "A token is saved. Leave empty to keep it." : "Only for a private repository, when you use no source", { type: "password", autocomplete: "off" });
+  const note = h("small"), select = h("select", { name: "source_id" }, h("option", { value: "" }, "None: public repository or own token"), sources.map((s) => h("option", { value: s.id }, `${s.name} (${s.account})`)));
+  select.value = a.source_id ?? "";
+  let repos = [], asked = 0;
+  const loadBranches = async () => {
+    const url = repo.querySelector("input").value.trim();
+    branchList.replaceChildren();
+    if (!select.value || !url) return;
+    const mine = ++asked, r = await api(`/sources/${select.value}/branches?repo=${encodeURIComponent(url)}`).catch(() => null);
+    if (r && mine === asked) branchList.replaceChildren(...r.branches.map((b) => h("option", { value: b })));
+  };
+  const load = async () => {
+    const id = select.value;
+    token.hidden = !!id;
+    repos = []; repoList.replaceChildren(); note.textContent = id ? "Loading repositories…" : "";
+    if (!id) return;
+    try {
+      const r = (await api(`/sources/${id}/repos`)).repos;
+      if (select.value !== id) return;
+      repos = r;
+      repoList.replaceChildren(...r.map((x) => h("option", { value: x.url }, x.name)));
+      note.textContent = `${r.length} ${r.length === 1 ? "repository" : "repositories"}: click the field below or type part of a name`;
+    } catch (e) { note.textContent = e.message; }
+    loadBranches();
+  };
+  select.addEventListener("change", load);
+  repo.querySelector("input").addEventListener("change", (e) => {
+    const r = repos.find((x) => x.url === e.target.value.trim());
+    if (r) { branch.querySelector("input").value = r.branch; const n = e.target.form.elements.name; if (n && !n.value) n.value = appName(r.name); }
+    loadBranches();
+  });
+  load();
+  return [h("label", { class: "wide" }, "Source", select, note, !sources.length && h("small", null, h("a", { href: "#/source" }, "Connect GitHub"), " to pick repositories from a list")), repo, branch, token, repoList, branchList];
+}
+
+function fields(a, isNew, sources = []) {
   const input = (name, title, help, props = {}) => h("label", { class: props.wide ? "wide" : null }, title, h("input", { name, value: a[name] ?? "", ...props, wide: null }), help && h("small", null, help));
   const area = (name, title, help, rows) => h("label", { class: "wide" }, title, h("textarea", { name, rows, spellcheck: "false", value: a[name] ?? "" }), h("small", null, help));
   return [
     h("section", { class: "card" }, h("h2", null, "Source"), h("div", { class: "fields" },
       isNew && input("name", "Name", "Small letters, digits and dashes. Other apps reach it by this name. Cannot be changed later.", { required: true, autocomplete: "off" }),
       a.type === "git" ? [
-        input("repo", "Repository", null, { required: true, type: "url", placeholder: "https://github.com/you/project" }),
-        input("branch", "Branch", null, { required: true }),
-        input("git_token", "Access token", a.has_token ? "A token is saved. Leave empty to keep it." : "Only for a private repository: a GitHub fine-grained token with read access to its contents", { type: "password", autocomplete: "off" }),
+        gitFields(a, sources, input),
         input("base_dir", "Folder", "Only when the app is not at the top of the repository"),
         input("dockerfile", "Dockerfile", "Leave empty to detect: Dockerfile, Node.js or static site"),
       ] : input("image", "Docker image", null, { required: true, placeholder: "nginx:alpine" }))),
@@ -142,24 +359,25 @@ function fields(a, isNew) {
       input("domains", "Domains", "Separate with commas. HTTPS certificates are automatic once DNS points here. Leave empty to keep it private.", { placeholder: "crm.example.com" }),
       input("port", "Port", "The port the app listens on, also given to it as PORT", { required: true, type: "number", min: 1, max: 65535 }),
       input("health_path", "Health check path", "Must answer with a status below 400. Empty: only checks that the port is open."),
-      input("health_seconds", "Start-up time (seconds)", "A new version that is not healthy by then is not used", { type: "number", min: 5, max: 1800, value: a.health_seconds ?? 90 }),
+      input("health_seconds", "Start-up time (seconds)", "A new version that is not healthy by then is not used", { type: "number", min: 2, max: 1800, value: a.health_seconds ?? 90 }),
       input("memory_mb", "Memory limit (MB)", "0 means no limit", { type: "number", min: 0, value: a.memory_mb ?? 0 }))),
-    h("section", { class: "card" }, h("h2", null, "Data and variables"), h("div", { class: "fields" },
+    h("section", { class: "card" }, h("h2", null, isNew ? "Data and variables" : "Data"), h("div", { class: "fields" },
       area("mounts", "Persistent folders", "Full paths inside the app, one per line, like /app/data. They survive deployments. The old version is stopped before the new one starts, so there is a short pause.", 2),
-      area("env", "Environment variables", "NAME=value, one per line. Stored encrypted. Used for the build and while running.", 8))),
+      isNew && area("env", "Environment variables", "NAME=value, one per line. Stored encrypted. Used for the build and while running.", 8))),
   ];
 }
 const formData = (form) => ({ ...Object.fromEntries(new FormData(form)), auto_deploy: form.elements.auto_deploy?.checked, clear_token: form.elements.clear_token?.checked });
 
 async function newApp() {
-  const body = h("div");
+  const body = h("div"), { sources } = await api("/sources"), given = prefill;
+  prefill = null;
   const pick = (key) => {
-    const a = presets[key][1]();
+    const a = { ...(key === "git" ? { source_id: sources[0]?.id } : {}), ...presets[key][1](), ...(key === "git" ? given : {}) };
     const uri = a.hint && h("code", { class: "mono" }, a.hint(a.name));
     const form = h("form", { onsubmit: act(async (e) => {
       const r = await api("/apps", { ...formData(e.target), type: a.type, deploy: true });
       go(`#/deployment/${r.deployment}`);
-    }) }, fields(a, true), uri && h("section", { class: "card" }, h("h2", null, "Connection address"), h("p", { class: "dim small" }, "For your other apps on this server. It is not reachable from the internet."), uri),
+    }) }, fields(a, true, sources), uri && h("section", { class: "card" }, h("h2", null, "Connection address"), h("p", { class: "dim small" }, "For your other apps on this server. It is not reachable from the internet."), uri),
     h("div", null, h("button", { class: "primary" }, "Create and deploy")));
     if (uri) form.elements.name.addEventListener("input", (e) => { uri.textContent = a.hint(e.target.value); });
     body.replaceChildren(form);
@@ -169,37 +387,145 @@ async function newApp() {
     h("label", null, "What do you want to run?", h("select", { onchange: (e) => pick(e.target.value) }, Object.entries(presets).map(([k, [name]]) => h("option", { value: k }, name)))), body];
 }
 
-async function appPage(id, tab) {
-  const a = await api(`/apps/${id}`);
-  const post = (path, message) => act(async () => {
-    const r = await api(`/apps/${id}/${path}`, {});
-    if (r.deployment) go(`#/deployment/${r.deployment}`); else { toast(message); show(); }
+async function appPage(p, id, tab) {
+  let a = await api(`/apps/${id}`);
+  const post = (path, message, body = {}) => act(async () => {
+    const r = await api(`/apps/${id}/${path}`, body);
+    if (r.deployment) go(`#/deployment/${r.deployment}`); else toast(message);
   });
-  const tabs = { deployments: "Deployments", logs: "Logs", settings: "Settings", ...(a.type === "git" ? { webhook: "Auto deploy" } : {}) };
-  const panes = { deployments: deployments, logs, settings, webhook };
-  return [
-    h("div", { class: "row spread" }, h("div", null, h("h1", null, a.name), h("div", { class: "row small" }, status(appStatus(a)), links(a.domains).map((u) => h("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, u.replace("https://", ""))))),
+  const tabs = { deployments: "Deployments", logs: "Logs", env: "Variables", backups: "Backups", tasks: "Commands", settings: "Settings", ...(a.type === "git" ? { webhook: "Auto deploy" } : {}) };
+  const panes = { deployments, logs, env: variables, backups, tasks, settings, webhook };
+  const head = h("div", { class: "head" });
+  const paint = painter(({ a, runtime }) => head.replaceChildren(
+    h("div", { class: "row spread" }, h("div", null, h("h1", null, a.name), h("div", { class: "row small" }, status(appStatus(a, runtime)), links(a.domains).map((u) => h("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, u.replace("https://", ""))))),
       h("div", { class: "row" }, h("button", { class: "primary", onclick: post("deploy") }, "Deploy"),
         a.container && h("button", { onclick: post("restart"), title: "Same version, with the current settings and variables" }, a.stopped ? "Start" : "Restart"),
         a.container && !a.stopped && h("button", { onclick: post("stop", "Stopped") }, "Stop"))),
-    h("nav", { class: "tabs" }, Object.entries(tabs).map(([k, name]) => h("a", { href: `#/app/${id}/${k}`, "aria-current": k === tab ? "page" : null }, name))),
-    await (panes[tab] ?? deployments)(a),
+    ...(a.pending && !a.busy ? [h("div", { class: "card row spread pending" }, h("span", null, h("b", null, "Changes are not in use yet. "), "Restart applies them to the running app. Deploy if the build needs them too."), h("button", { onclick: post("restart") }, "Restart now"))] : [])));
+  const pane = await (panes[tab] ?? deployments)(a, p);
+  const update = async (o) => { paint({ a: { name: a.name, domains: a.domains, busy: a.busy, container: a.container, stopped: a.stopped, pending: a.pending, last: a.last && { status: a.last.status } }, runtime: o.apps.find((x) => x.id === id)?.runtime }); };
+  await update(await api("/overview"));
+  p.change = async () => {
+    const [n, o] = await Promise.all([api(`/apps/${id}`), api("/overview")]);
+    a = n;
+    await update(o);
+    pane.update?.(a);
+  };
+  return [head, h("nav", { class: "tabs" }, Object.entries(tabs).map(([k, name]) => h("a", { href: `#/app/${id}/${k}`, "aria-current": k === tab ? "page" : null }, name))), pane];
+}
+
+/** The reason of a failure, what to do about it, and the lines that show it. */
+function failure(d, app, retry = true) {
+  const x = d.diagnosis ?? { title: d.error || "The deployment failed", advice: "", lines: "" };
+  return [
+    h("p", { class: "why" }, h("b", { class: "bad" }, x.title)), x.advice && h("p", null, x.advice),
+    x.lines && h("pre", { class: "excerpt", tabindex: "0", "aria-label": "Lines from the log" }, x.lines),
+    h("div", { class: "row" },
+      x.page === "env" && h("button", { class: "primary", onclick: () => { addName = x.variable; go(`#/app/${app}/env`); } }, x.variable ? `Add ${x.variable}` : "Open variables"),
+      x.page === "settings" && h("a", { class: "button primary", href: `#/app/${app}/settings` }, "Open settings"),
+      retry && h("button", { onclick: act(async () => { const r = await api(`/apps/${app}/deploy`, {}); go(`#/deployment/${r.deployment}`); }) }, "Deploy again")),
   ];
 }
 
-async function deployments(a) {
-  if (a.busy) every(3000, async () => { if (!(await api(`/apps/${a.id}`)).busy) show(); });
-  if (!a.deployments.length) return h("p", { class: "dim" }, "No deployments yet.");
-  const newest = a.deployments.find((d) => d.status === "live")?.id;
-  return h("section", { class: "card scroll" }, h("table", null, h("thead", null, h("tr", null, ["Status", "Version", "When", ""].map((t) => h("th", null, t)))),
-    h("tbody", null, a.deployments.map((d) => h("tr", null, h("td", null, status(label[d.status])),
-      h("td", null, d.commit_sha && [h("span", { class: "mono" }, d.commit_sha.slice(0, 7)), " ", d.commit_message, h("br")], h("span", { class: "dim small" }, d.reason, d.error && `: ${d.error}`)),
-      h("td", { class: "dim" }, ago(d.created)),
-      h("td", null, h("div", { class: "row" }, h("a", { class: "button small", href: `#/deployment/${d.id}` }, "Log"),
-        d.can_rollback && d.id !== newest ? h("button", { class: "small", onclick: act(async () => { const r = await api(`/apps/${a.id}/rollback`, { deployment: d.id }); go(`#/deployment/${r.deployment}`); }) }, "Roll back to this") : null)))))));
+async function errorsPage(p) {
+  const box = h("div", { class: "stack" });
+  const paint = painter(({ errors }) => {
+    const open = errors.filter((e) => e.open), old = errors.filter((e) => !e.open);
+    box.replaceChildren(
+      ...(open.length ? open.map((e) => h("section", { class: "card notice" },
+        h("div", { class: "row spread" }, h("h2", null, h("a", { href: `#/app/${e.app_id}` }, e.app)), h("span", { class: "dim small" }, e.commit_sha && [h("span", { class: "mono" }, e.commit_sha.slice(0, 7)), " · "], ago(e.finished), " · ", h("a", { href: `#/deployment/${e.id}` }, "Full log"))),
+        failure(e, e.app_id))) : [h("section", { class: "card" }, h("h2", null, "No open errors"), h("p", { class: "dim" }, "The last finished deployment of every app succeeded, or none has run yet."))]),
+      ...(old.length ? [h("section", { class: "card scroll" }, h("h2", null, "Earlier"), h("table", null, h("tbody", null, old.map((e) => h("tr", null, h("td", null, e.app), h("td", null, e.diagnosis?.title ?? e.error), h("td", { class: "dim" }, ago(e.finished)), h("td", null, h("a", { href: `#/deployment/${e.id}` }, "Log")))))))] : []));
+  });
+  const fill = async () => paint(await api("/errors"));
+  await fill();
+  p.change = fill;
+  return [h("h1", null, "Deployment errors"), box];
 }
 
-async function logs(a) {
+let addName = null;
+function variables(a) {
+  const list = h("div", { class: "vars" }), missing = h("div"), file = h("textarea", { rows: 8, spellcheck: "false", "aria-label": "Contents of a .env file", placeholder: "NAME=value" });
+  const nameOf = (r) => r.querySelector("input").value.trim();
+  const rows = () => [...list.children];
+  const row = (i, open) => {
+    // A textarea keeps line breaks, which keys and certificates have.
+    const value = h("textarea", { rows: 1, spellcheck: "false", autocomplete: "off", "aria-label": "Value", class: open ? "" : "masked", value: i.value ?? "" });
+    const eye = h("button", { type: "button", onclick: () => { eye.textContent = value.classList.toggle("masked") ? "Show" : "Hide"; value.rows = value.classList.contains("masked") ? 1 : Math.min(8, value.value.split("\n").length); } }, open ? "Hide" : "Show");
+    const r = h("div", { class: "var" },
+      h("input", { value: i.name ?? "", placeholder: "NAME", spellcheck: "false", autocomplete: "off", "aria-label": "Name", oninput: () => hints(),
+        onpaste: (e) => { const t = e.clipboardData.getData("text"); if (/\n|=/.test(t)) { e.preventDefault(); if (!nameOf(r)) r.remove(); act(() => merge(t))(e); } } }),
+      value, eye, h("button", { type: "button", class: "danger", onclick: () => { r.remove(); hints(); } }, "Remove"));
+    return r;
+  };
+  const comments = new Map(); // row -> comment lines in front of it
+  let after = [];
+  const add = (name, value = "") => { const r = row({ name, value }, true); list.append(r); hints(); r.querySelector(name ? "textarea" : "input").focus(); return r; };
+  const hints = () => {
+    const have = new Set(rows().map(nameOf)), lack = a.expected_env.filter((n) => !have.has(n));
+    missing.replaceChildren(...(lack.length ? [h("div", { class: "card pending" }, h("p", null, h("b", null, "Not set yet. "), "The repository's example file also lists:"), h("div", { class: "row" }, lack.map((n) => h("button", { type: "button", class: "mono", onclick: () => add(n) }, `+ ${n}`))))] : []));
+  };
+  async function merge(text) {
+    const { items } = await api("/env/read", { text });
+    let n = 0;
+    for (const i of items) {
+      if (!i.name) continue;
+      const found = rows().find((r) => nameOf(r) === i.name);
+      if (found) found.querySelector("textarea").value = i.value; else list.append(row(i));
+      n++;
+    }
+    hints();
+    toast(`${n} variables read. Save to keep them.`);
+  }
+  let pendingComments = [];
+  for (const i of a.env_items) {
+    if (!i.name) { pendingComments.push(i); continue; }
+    const r = row(i);
+    comments.set(r, pendingComments); pendingComments = [];
+    list.append(r);
+  }
+  after = pendingComments;
+  const save = async () => {
+    const items = [...rows().filter((r) => nameOf(r) || r.querySelector("textarea").value).flatMap((r) => [...(comments.get(r) ?? []), { name: nameOf(r), value: r.querySelector("textarea").value }]), ...after];
+    await api(`/apps/${a.id}/env`, { items });
+  };
+  const el = h("div", { class: "stack" }, missing,
+    h("form", { class: "card", onsubmit: act(async (e) => {
+      const restart = e.submitter?.value === "restart";
+      await save();
+      if (restart) { const r = await api(`/apps/${a.id}/restart`, {}); go(`#/deployment/${r.deployment}`); } else toast("Saved");
+    }) }, h("p", { class: "dim small" }, "Stored encrypted. Given to the build and to the running app. PORT is set by the panel."), list,
+    h("div", { class: "row" }, h("button", { type: "button", onclick: () => add("") }, "Add variable"), h("span", { class: "grow" }), h("button", { class: "primary" }, "Save"), a.container && !a.stopped && h("button", { value: "restart" }, "Save and restart"))),
+    h("details", { class: "card" }, h("summary", null, "Import a .env file"), h("div", { class: "stack" }, h("p", { class: "dim small" }, "Paste its contents. Variables with the same name are replaced, the others stay."), file,
+      h("div", null, h("button", { onclick: act(async () => { await merge(file.value); file.value = ""; }) }, "Read variables")))));
+  hints();
+  if (addName) { const n = addName; addName = null; const r = rows().find((x) => nameOf(x) === n); setTimeout(() => (r ? r.querySelector("textarea").focus() : add(n)), 50); }
+  // New hints may arrive while editing; what was typed stays.
+  el.update = (n) => { a.expected_env = n.expected_env; hints(); };
+  return el;
+}
+
+function deployments(a) {
+  const el = h("div", { class: "stack" });
+  const paint = painter((list) => {
+    if (!list.length) return el.replaceChildren(h("p", { class: "dim" }, "No deployments yet."));
+    const newest = list.find((d) => d.status === "live")?.id;
+    const finished = list.find((d) => ["live", "failed"].includes(d.status) && d.reason !== "Restart");
+    el.replaceChildren(...(finished?.status === "failed" ? [h("section", { class: "card notice" }, h("h2", null, "The last deployment failed"), failure(finished, a.id))] : []),
+      h("section", { class: "card scroll" }, h("table", null, h("thead", null, h("tr", null, ["Status", "Version", "When", ""].map((t) => h("th", null, t)))),
+        h("tbody", null, list.map((d) => h("tr", null, h("td", null, status(label[d.status])),
+          h("td", null, d.commit_sha && [h("span", { class: "mono" }, d.commit_sha.slice(0, 7)), " ", d.commit_message, h("br")], h("span", { class: "dim small" }, d.reason, (d.diagnosis?.title ?? d.error) && `: ${d.diagnosis?.title ?? d.error}`)),
+          h("td", { class: "dim" }, ago(d.created), d.finished && d.started && h("div", { class: "small" }, took(d))),
+          h("td", null, h("div", { class: "row" }, h("a", { class: "button small", href: `#/deployment/${d.id}` }, "Log"),
+            d.can_rollback && d.id !== newest ? h("button", { class: "small", onclick: act(async () => { const r = await api(`/apps/${a.id}/rollback`, { deployment: d.id }); go(`#/deployment/${r.deployment}`); }) }, "Roll back to this") : null))))))),
+      ...(a.type === "git" ? [h("div", null, h("button", { class: "small", onclick: act(async () => { const r = await api(`/apps/${a.id}/deploy`, { fresh: true }); go(`#/deployment/${r.deployment}`); }) }, "Rebuild from scratch"), h("span", { class: "dim small" }, " Ignores everything kept from earlier builds. Slower."))] : []));
+  });
+  paint(a.deployments);
+  el.update = (n) => paint(n.deployments);
+  return el;
+}
+
+async function logs(a, p) {
   const pre = h("pre", { tabindex: "0", "aria-label": "App output" });
   const fill = async () => {
     const { text } = await api(`/apps/${a.id}/logs`);
@@ -210,24 +536,78 @@ async function logs(a) {
   };
   await fill();
   requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
-  every(3000, fill);
+  p.every(2000, fill);
   return pre;
 }
 
-function settings(a) {
-  return [
-    h("form", { onsubmit: act(async (e) => { await api(`/apps/${a.id}`, formData(e.target)); toast("Saved. Restart to use new variables; deploy if the build needs them."); show(); }) },
-      fields(a, false),
-      a.type === "git" && h("section", { class: "card row" }, h("label", { class: "check" }, h("input", { type: "checkbox", name: "auto_deploy", checked: !!a.auto_deploy }), "Deploy when GitHub reports a push"),
+const size = (n) => (n < 1e6 ? `${Math.max(1, Math.round(n / 1e3))} KB` : n < 1e9 ? `${(n / 1e6).toFixed(1)} MB` : gb(n));
+const jobLabel = { running: ["wait", "Running"], done: ["ok", "Done"], failed: ["bad", "Failed"] };
+const times = { "0 3 * * *": "Every day at 3:00", "0 * * * *": "Every hour", "0 3 * * 0": "Every Sunday at 3:00", "0 3 1 * *": "On the 1st of each month at 3:00" };
+/** A list of usual times, or a cron expression. */
+function when() {
+  const cron = h("input", { name: "cron", required: true, value: "0 3 * * *", spellcheck: "false", class: "mono", "aria-label": "Cron expression" }), own = h("label", { hidden: true }, "Cron expression", cron, h("small", null, "Minute, hour, day, month, weekday"));
+  return [h("label", null, "When", h("select", { onchange: (e) => { own.hidden = !!e.target.value; if (e.target.value) cron.value = e.target.value; } }, Object.entries(times).map(([k, t]) => h("option", { value: k }, t)), h("option", { value: "" }, "Other"))), own];
+}
+const scheduleList = (list, zone, refill) => (list.length ? h("table", null, h("tbody", null, list.map((s) => h("tr", null, h("td", null, h("b", null, s.name), s.command && h("div", { class: "mono dim" }, s.command)), h("td", null, times[s.cron] ?? h("span", { class: "mono" }, s.cron), h("div", { class: "dim small" }, zone, s.kind === "backup" && ` · keeps ${s.keep}`)),
+  h("td", { class: "end" }, h("div", { class: "row end" }, h("button", { class: "small", onclick: act(async () => { await api(`/schedules/${s.id}`, { enabled: !s.enabled }); refill(); }) }, s.enabled ? "Pause" : "Resume"), h("button", { class: "small danger", onclick: act(async () => { if (!confirm(`Remove ${s.name}?`)) return; await api(`/schedules/${s.id}/delete`, {}); refill(); }) }, "Remove"))))))) : null);
+
+async function backups(a) {
+  const first = await api(`/apps/${a.id}/jobs`);
+  if (!first.backup) return h("section", { class: "card" }, h("h2", null, "Nothing to back up"), h("p", { class: "dim" }, "This app has no persistent folders. Its code is in the repository."));
+  const plan = h("div"), done = h("div");
+  const paint = painter((d) => {
+    plan.replaceChildren(...[scheduleList(d.schedules.filter((s) => s.kind === "backup"), d.zone, fill)].filter(Boolean));
+    const list = d.jobs.filter((j) => j.kind !== "command");
+    done.replaceChildren(list.length ? h("table", null, h("tbody", null, list.map((j) => h("tr", null, h("td", null, status(j.kind === "restore" ? [jobLabel[j.status][0], `Restore: ${jobLabel[j.status][1].toLowerCase()}`] : jobLabel[j.status])),
+      h("td", null, new Date(j.created).toLocaleString(), h("div", { class: "dim small" }, [j.kind === "restore" ? `From ${j.file}` : j.schedule_id ? "Scheduled" : "By hand", j.size && size(j.size), j.remote ? "also on S3" : "", j.output].filter(Boolean).join(" · "))),
+      h("td", { class: "end" }, j.kind === "backup" && j.status === "done" ? h("div", { class: "row end" }, h("a", { class: "button small", href: `/api/jobs/${j.id}/file`, download: "" }, "Download"),
+        h("button", { class: "small", onclick: act(async () => { const name = prompt(`This replaces the present data of ${a.name} with the backup of ${new Date(j.created).toLocaleString()}. The present data is saved as a backup first.\n\nType ${a.name} to go on:`); if (name === null) return; await api(`/jobs/${j.id}/restore`, { confirm: name }); fill(); }) }, "Restore"),
+        h("button", { class: "small danger", onclick: act(async () => { if (!confirm("Delete this backup? This cannot be undone.")) return; await api(`/jobs/${j.id}/delete`, {}); fill(); }) }, "Delete")) : null))))) : h("p", { class: "dim" }, "No backups yet."));
+  });
+  const fill = async () => paint(await api(`/apps/${a.id}/jobs`));
+  paint(first);
+  const el = h("div", { class: "stack" },
+    !first.storage && h("div", { class: "card pending" }, h("b", null, "Backups stay on this server only. "), h("a", { href: "#/integrations/storage" }, "Connect S3 storage"), " to keep a copy elsewhere."),
+    h("section", { class: "card stack scroll" }, h("div", { class: "row spread" }, h("div", null, h("h2", null, "Backups"), h("span", { class: "dim small" }, first.backup, first.backup.startsWith("Copy") && ". The app pauses while its files are copied.")), h("button", { class: "primary", onclick: act(async () => { await api(`/apps/${a.id}/backup`, {}); fill(); }) }, "Back up now")), done),
+    h("section", { class: "card stack scroll" }, h("h2", null, "Schedule"), plan, h("form", { onsubmit: act(async (e) => { await api(`/apps/${a.id}/schedules`, { kind: "backup", ...Object.fromEntries(new FormData(e.target)) }); toast("Added"); fill(); }) },
+      h("div", { class: "fields" }, when(), field("keep", "Keep the newest", "Older ones of this schedule are deleted", { type: "number", min: 1, max: 1000, value: 7 })), h("div", null, h("button", null, "Add schedule")))));
+  el.update = () => fill().catch(() => {});
+  return el;
+}
+
+async function tasks(a) {
+  const plan = h("div"), done = h("div", { class: "stack" });
+  const paint = painter((d) => {
+    plan.replaceChildren(...[scheduleList(d.schedules.filter((s) => s.kind === "command"), d.zone, fill)].filter(Boolean));
+    const open = new Set([...done.querySelectorAll("details[open]")].map((x) => x.id));
+    done.replaceChildren(...d.jobs.filter((j) => j.kind === "command").map((j, i) => h("details", { class: "card", id: `job${j.id}`, open: i === 0 || open.has(`job${j.id}`) }, h("summary", null, status(jobLabel[j.status]), " ", h("span", { class: "mono" }, j.command), h("span", { class: "dim small" }, ` · ${j.schedule_id ? "scheduled" : "by hand"} · ${ago(j.created)}`)), h("pre", { class: "excerpt", tabindex: "0" }, j.output || (j.status === "running" ? "Running…" : "No output")))));
+  });
+  const fill = async () => paint(await api(`/apps/${a.id}/jobs`));
+  await fill();
+  const el = h("div", { class: "stack" },
+    h("form", { class: "card", onsubmit: act(async (e) => { await api(`/apps/${a.id}/command`, Object.fromEntries(new FormData(e.target))); fill(); }) }, h("h2", null, "Run a command"), h("label", null, "Command", h("input", { name: "command", required: true, spellcheck: "false", autocomplete: "off", class: "mono", placeholder: "npm run migrate" }), h("small", null, "Runs with sh inside the running app, for 30 minutes at most. It cannot ask questions.")), h("div", null, h("button", { class: "primary" }, "Run"))),
+    done,
+    h("section", { class: "card stack scroll" }, h("h2", null, "Scheduled commands"), plan, h("form", { onsubmit: act(async (e) => { await api(`/apps/${a.id}/schedules`, { kind: "command", ...Object.fromEntries(new FormData(e.target)) }); e.target.reset(); toast("Added"); fill(); }) },
+      h("div", { class: "fields" }, field("name", "Name", null, { required: true, maxlength: 60 }), field("command", "Command", null, { required: true, spellcheck: "false", class: "mono" }), when()), h("div", null, h("button", null, "Add schedule")))));
+  el.update = () => fill().catch(() => {});
+  return el;
+}
+
+async function settings(a) {
+  const { sources } = await api("/sources");
+  return h("div", { class: "stack" },
+    h("form", { onsubmit: act(async (e) => { await api(`/apps/${a.id}`, formData(e.target)); toast("Saved"); show(); }) },
+      fields(a, false, sources),
+      a.type === "git" && h("section", { class: "card row" }, h("label", { class: "check" }, h("input", { type: "checkbox", name: "auto_deploy", checked: !!a.auto_deploy }), "Deploy when a push is reported"),
         a.has_token && h("label", { class: "check" }, h("input", { type: "checkbox", name: "clear_token" }), "Remove the saved access token")),
       h("div", null, h("button", { class: "primary" }, "Save"))),
     h("section", { class: "card" }, h("h2", null, "Delete this app"), h("form", { onsubmit: act(async (e) => {
       await api(`/apps/${a.id}/delete`, { confirm: e.target.elements.confirm.value, with_data: !!e.target.elements.with_data?.checked });
       toast(`${a.name} deleted`); go("#/");
     }) }, h("label", null, `Type ${a.name} to confirm`, h("input", { name: "confirm", required: true, autocomplete: "off" })),
-    a.mounts && h("label", { class: "check" }, h("input", { type: "checkbox", name: "with_data" }), "Also delete its persistent data. This cannot be undone."),
+    a.mounts && h("label", { class: "check" }, h("input", { type: "checkbox", name: "with_data" }), "Also delete its persistent data and the backups on this server. This cannot be undone."),
     h("div", null, h("button", { class: "danger" }, "Delete app")))),
-  ];
+  );
 }
 
 async function webhook(a) {
@@ -235,30 +615,44 @@ async function webhook(a) {
   const base = panelDomain ? (panelDomain.startsWith("http") ? panelDomain : `https://${panelDomain}`) : null;
   const copy = (text) => h("button", { type: "button", onclick: act(async () => { await navigator.clipboard.writeText(text); toast("Copied"); }) }, "Copy");
   const row = (name, value) => h("div", null, h("b", null, name), h("div", { class: "row" }, h("code", { class: "mono" }, value), copy(value)));
-  if (!base) return h("p", { class: "card" }, "GitHub needs a public address for the panel. Set PANEL_DOMAIN in .env and run install.sh again.");
-  return h("section", { class: "card fields" }, h("p", { class: "wide" }, "In GitHub open the repository's Settings > Webhooks > Add webhook, choose content type application/json, and enter:"),
-    row("Payload URL", `${base}/hooks/github/${a.id}`), row("Secret", a.hook_secret),
-    h("p", { class: "wide dim" }, `Every push to ${a.branch} is then deployed. Put [skip deploy] in a commit message to leave it out.`));
+  const kind = (await api("/sources")).sources.find((s) => s.id === a.source_id)?.kind ?? (a.repo.includes("gitlab") ? "gitlab" : "github"), title = providers[kind].title;
+  if (!base) return h("p", { class: "card" }, title, " needs a public address for the panel. Set PANEL_DOMAIN in .env and run install.sh again.");
+  const auto = kind === "github" && a.source_id && h("section", { class: "card row spread" }, h("span", null, h("b", null, "Let Deckhand set it up. "), "Adds the webhook to the repository on GitHub."), h("button", { class: "primary", onclick: act(async () => { await api(`/apps/${a.id}/hook`, {}); toast(`Every push to ${a.branch} is now deployed`); }) }, "Set up on GitHub"));
+  return h("div", { class: "stack" }, auto, h("section", { class: "card fields" }, h("p", { class: "wide" }, `${auto ? "Or by hand: in" : "In"} ${title} open the repository's Settings > Webhooks and add one for push events${kind === "gitlab" ? "" : " with content type application/json"}. Enter:`),
+    row("Payload URL", `${base}/hooks/git/${a.id}`), row(kind === "gitlab" ? "Secret token" : "Secret", a.hook_secret),
+    h("p", { class: "wide dim" }, `Every push to ${a.branch} is then deployed. Put [skip deploy] in a commit message to leave it out.`)));
 }
 
-async function deploymentPage(id) {
+async function deploymentPage(p, id) {
   let d = await api(`/deployments/${id}`);
   const a = await api(`/apps/${d.app_id}`);
-  const pre = h("pre", { tabindex: "0", "aria-label": "Deployment log" }, d.log), state = h("span"), stop = h("button", { onclick: act(async () => { await api(`/deployments/${id}/cancel`, {}); }) }, "Cancel");
+  const pre = h("pre", { tabindex: "0", "aria-label": "Deployment log" }, d.log), state = h("span"), why = h("div"), clock = h("span", { class: "dim small" });
+  const stop = h("button", { onclick: act(async () => { await api(`/deployments/${id}/cancel`, {}); }) }, "Cancel");
   const active = () => ["queued", "running"].includes(d.status);
-  const paint = () => { state.replaceChildren(status(label[d.status])); stop.hidden = !active(); };
-  paint();
-  const poll = async () => {
-    if (!active()) return;
+  const tick = () => { clock.textContent = d.started ? took({ started: d.started, finished: d.finished ?? Date.now() }) : ""; };
+  const paint = painter(() => {
+    state.replaceChildren(status(label[d.status]));
+    stop.hidden = !active();
+    why.replaceChildren(...(d.status === "failed" ? [h("section", { class: "card notice" }, failure(d, a.id))] : []));
+    why.hidden = d.status !== "failed";
+    tick();
+  });
+  paint(d.status);
+  let reading = null;
+  const read = async () => {
     const n = await api(`/deployments/${id}?from=${d.next}`);
     const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
     if (n.log) { pre.append(n.log); if (atEnd) pre.scrollTop = pre.scrollHeight; }
     d = n;
-    paint();
+    paint(d.status);
   };
-  if (active()) every(1200, poll);
+  // One read after the other, so that no part of the log is added twice.
+  const next = () => { reading = (reading ?? Promise.resolve()).then(read).catch(() => {}); return reading; };
+  p.change = next;
+  p.log = (n) => { if (n === undefined || n === id) next(); };
+  p.every(1000, async () => { if (active()) tick(); });
   requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
-  return [h("div", { class: "row spread" }, h("div", null, h("a", { href: `#/app/${a.id}` }, a.name), h("h1", null, `Deployment #${id}`), state), stop), pre];
+  return [h("div", { class: "row spread" }, h("div", null, h("a", { href: `#/app/${a.id}` }, a.name), h("h1", null, `Deployment #${id}`), h("div", { class: "row" }, state, clock)), stop), why, pre];
 }
 
 show();

@@ -4,25 +4,34 @@ import net from "node:net";
 import path from "node:path";
 import { all, dataDir, get, insert, logFile, run, update } from "./db.js";
 import { docker, exec } from "./exec.js";
-import { plan } from "./buildplan.js";
+import { diagnose } from "./diagnose.js";
+import { changed, logged, notice } from "./live.js";
+import { expectedEnv, plan } from "./buildplan.js";
+import { locked, withApp } from "./lock.js";
+import { deleteBackupsOf, recoverJobs } from "./jobs.js";
+import { gitLogin } from "./sources.js";
 import { applyProxy } from "./proxy.js";
-import { UserError, parseEnv, shellQuote, splitMounts, unseal, volumeName } from "./util.js";
+import { UserError, fingerprint, parseEnv, shellQuote, splitMounts, unseal, volumeName } from "./util.js";
 
 const KEEP_IMAGES = 3, KEEP_DEPLOYMENTS = 50, STOP_SECONDS = 30, MAX_LOG = 5_000_000;
 const workDir = path.join(dataDir, "work");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const seconds = (since) => `${((Date.now() - since) / 1000).toFixed(1)} s`;
 const repoTag = (app) => `deckhand/${app.name}`;
 const appById = (id) => get("SELECT * FROM app WHERE id = ?", id);
 
 let current = null; // { id, app_id, abort }
 let ready = false, pumping = false, closing = false, idle = Promise.resolve();
 
+/** What a restart applies. The panel compares this with what the running version was started with. */
+export const configOf = (app) => fingerprint([unseal(app.env), app.port, app.mounts, app.memory_mb]);
 export const busy = (appId) => !!get("SELECT 1 FROM deployment WHERE app_id = ? AND status IN ('queued', 'running')", appId);
 
 /** Adds a deployment. One that still waits for the same app is replaced: only the newest matters. */
-export function enqueue(appId, reason, { image = null, rollbackOf = null } = {}) {
+export function enqueue(appId, reason, { image = null, rollbackOf = null, fresh = false } = {}) {
   run("UPDATE deployment SET status = 'cancelled', error = 'Replaced by a newer deployment', finished = ? WHERE app_id = ? AND status = 'queued'", Date.now(), appId);
-  const id = insert("deployment", { app_id: appId, reason, image, rollback_of: rollbackOf, created: Date.now() });
+  const id = insert("deployment", { app_id: appId, reason, image, rollback_of: rollbackOf, fresh: fresh ? 1 : 0, created: Date.now() });
+  changed();
   pump();
   return id;
 }
@@ -51,29 +60,39 @@ export async function shutdown() {
 async function deploy(d) {
   const abort = new AbortController();
   current = { id: d.id, app_id: d.app_id, abort };
-  update("deployment", d.id, { status: "running", started: Date.now() });
+  const started = Date.now();
+  update("deployment", d.id, { status: "running", started });
+  changed();
   const file = logFile(d.id);
   let size = 0;
   const raw = (s) => {
     if (size > MAX_LOG) return;
     size += s.length;
     fs.appendFileSync(file, size > MAX_LOG ? "\n[log cut off here]\n" : s);
+    logged(d.id);
   };
   const log = (s) => raw(`==> ${s}\n`);
   const app = appById(d.app_id);
   try {
     const env = parseEnv(unseal(app.env));
     const image = await prepareImage(app, d, env, { log, raw, signal: abort.signal });
-    await rollOut(app, d, image, env, { log, raw, signal: abort.signal });
+    if (locked(app.id)) log("Waiting for a backup or restore to finish");
+    await withApp(app.id, () => rollOut(app, d, image, env, { log, raw, signal: abort.signal }));
     update("deployment", d.id, { status: "live", finished: Date.now() });
-    log("Live.");
+    log(`Live after ${seconds(started)}.`);
+    notice({ kind: "ok", text: `${app.name} is live`, link: `#/deployment/${d.id}` });
   } catch (e) {
     const cancelled = abort.signal.aborted;
     log(cancelled ? "Cancelled." : `Failed: ${e.message}`);
-    update("deployment", d.id, { status: cancelled ? "cancelled" : "failed", error: cancelled ? null : e.message.slice(0, 1000), finished: Date.now() });
+    const why = cancelled ? null : diagnose(e.message, fs.readFileSync(file, "utf8"));
+    update("deployment", d.id, { status: cancelled ? "cancelled" : "failed", error: cancelled ? null : e.message.slice(0, 1000),
+      diagnosis: why && JSON.stringify(why), finished: Date.now() });
+    if (why) notice({ kind: "bad", text: `${app.name} failed: ${why.title}`, link: `#/deployment/${d.id}` });
   }
   current = null;
+  changed();
   await cleanup(app).catch((e) => console.error("Cleanup:", e.message));
+  changed();
 }
 
 // ---- image ----
@@ -109,8 +128,18 @@ async function prepareImage(app, d, env, { log, raw, signal }) {
     const real = fs.realpathSync(dir);
     if (real !== root && !real.startsWith(root + path.sep)) throw new UserError("The folder points outside the repository");
 
-    const p = plan(real, { dockerfile: app.dockerfile, port: app.port, mounts: splitMounts(app.mounts) });
-    log(`Building: ${p.kind}`);
+    update("app", app.id, { expected_env: JSON.stringify(expectedEnv(real)) });
+    const p = plan(real, { name: app.name, dockerfile: app.dockerfile, port: app.port, mounts: splitMounts(app.mounts) });
+    const envKey = fingerprint(env);
+    const buildKey = fingerprint([sha, app.repo, app.base_dir, p.file ?? p.content, envKey]);
+    const same = !d.fresh && get("SELECT id, image FROM deployment WHERE app_id = ? AND build_key = ? AND status = 'live' AND image IS NOT NULL ORDER BY id DESC LIMIT 1", app.id, buildKey);
+    if (same && await docker(["image", "inspect", "--format", "{{.Id}}", same.image]).then(() => true, () => false)) {
+      log(`Same commit and variables as deployment #${same.id}: using its image, no build needed`);
+      update("deployment", d.id, { image: same.image, build_key: buildKey });
+      return same.image;
+    }
+    const begun = Date.now();
+    log(`Building: ${p.kind}${d.fresh ? ", from scratch" : ""}`);
     let file = path.join(real, p.file ?? "");
     if (p.content) {
       file = path.join(work, "Dockerfile");
@@ -123,9 +152,10 @@ async function prepareImage(app, d, env, { log, raw, signal }) {
     const args = Object.keys(env).filter((k) => p.args.has(k));
     const image = `${repoTag(app)}:${d.id}`;
     await docker(["buildx", "build", "--load", "--progress", "plain", "--label", `deckhand.image=${app.id}`, "--tag", image, "--file", file,
-      "--secret", `id=appenv,src=${secrets}`, ...args.flatMap((k) => ["--build-arg", k]), real],
+      ...(d.fresh ? ["--no-cache", "--pull"] : []), "--secret", `id=appenv,src=${secrets}`, ...(p.content ? ["--build-arg", `DECKHAND_ENV=${envKey}`] : []), ...args.flatMap((k) => ["--build-arg", k]), real],
     { env: Object.fromEntries(args.map((k) => [k, env[k]])), onOutput: raw, signal, timeout: 60 * 60_000 });
-    update("deployment", d.id, { image });
+    log(`Built in ${seconds(begun)}`);
+    update("deployment", d.id, { image, build_key: buildKey });
     return image;
   } finally {
     fs.rmSync(work, { recursive: true, force: true, maxRetries: 3 });
@@ -135,12 +165,12 @@ async function prepareImage(app, d, env, { log, raw, signal }) {
 /** The token goes through the environment: not in the address, the process list or the log. */
 function gitEnv(app) {
   const env = { GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: process.env.GIT_ALLOW_PROTOCOL || "https" };
-  const secret = unseal(app.git_token);
-  if (secret) {
+  const login = gitLogin(app);
+  if (login) {
     Object.assign(env, {
       GIT_CONFIG_COUNT: "1",
       GIT_CONFIG_KEY_0: `http.${new URL(app.repo).origin}/.extraHeader`,
-      GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${secret}`).toString("base64")}`,
+      GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(login).toString("base64")}`,
     });
   }
   return env;
@@ -177,7 +207,7 @@ async function rollOut(app, d, image, env, { log, raw, signal }) {
     // Only now: a version that crashes while starting must stay down instead of restarting forever.
     await docker(["update", "--restart", "unless-stopped", name]);
     await applyProxy({ app_id: app.id, container: name, port: app.port });
-    update("app", app.id, { container: name, live_port: app.port, stopped: 0 });
+    update("app", app.id, { container: name, live_port: app.port, stopped: 0, live_config: configOf(app) });
     live = true;
   } finally {
     if (!live) {
@@ -203,14 +233,15 @@ async function waitHealthy(app, name, { log, signal }) {
   const what = app.health_path ? `http://${name}:${app.port}${app.health_path}` : `port ${app.port}`;
   log(`Waiting up to ${app.health_seconds} seconds for ${what}`);
   const end = Date.now() + app.health_seconds * 1000;
-  let last = "no answer";
+  let last = "no answer", wait = 200;
   while (Date.now() < end) {
     signal.throwIfAborted();
     const state = JSON.parse(await docker(["inspect", "--format", "{{json .State}}", name]));
     if (!state.Running) throw new Error(state.OOMKilled ? "The app ran out of memory while starting" : `The app stopped while starting (exit code ${state.ExitCode})`);
     last = await probe(name, app.port, app.health_path);
     if (last === true) return log("Healthy");
-    await sleep(1000);
+    await sleep(wait);
+    wait = Math.min(1000, wait * 1.5);
   }
   throw new Error(`Health check did not pass: ${last}. The app must listen on 0.0.0.0, port ${app.port}`);
 }
@@ -233,7 +264,7 @@ function probe(host, port, healthPath) {
 
 // ---- everything else ----
 
-const refuseBusy = (app) => { if (busy(app.id)) throw new UserError("A deployment of this app is running. Wait for it or cancel it first."); };
+const refuseBusy = (app) => { if (busy(app.id)) throw new UserError("A deployment of this app is running. Wait for it or cancel it first."); if (locked(app.id)) throw new UserError("A backup or restore of this app is running. Wait for it first."); };
 
 export async function stopApp(app) {
   refuseBusy(app);
@@ -262,9 +293,11 @@ function again(app, d, reason) {
 
 export async function deleteApp(app, withData) {
   refuseBusy(app);
+  update("app", app.id, { stopped: 1 }); // going down on purpose
   const names = (await docker(["ps", "--all", "--filter", `label=deckhand.app=${app.id}`, "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   if (app.container && names.includes(app.container)) await stopContainer(app.container).catch(() => {});
   for (const n of names) await docker(["rm", "--force", n]);
+  if (withData) deleteBackupsOf(app);
   if (withData) for (const m of splitMounts(app.mounts)) await docker(["volume", "rm", "--force", volumeName(app.name, m)]);
   const images = all("SELECT DISTINCT image FROM deployment WHERE app_id = ? AND image LIKE 'deckhand/%'", app.id);
   for (const { image } of images) await docker(["image", "rm", image]).catch(() => {});
@@ -301,7 +334,9 @@ export async function recover() {
 async function reconcile() {
   // A build that was cut off leaves its source and variables behind.
   fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 3 });
-  run("UPDATE deployment SET status = 'failed', error = 'The panel restarted during this deployment', finished = ? WHERE status = 'running'", Date.now());
+  const cut = "The panel restarted during this deployment";
+  run("UPDATE deployment SET status = 'failed', error = ?, diagnosis = ?, finished = ? WHERE status = 'running'", cut, JSON.stringify(diagnose(cut)), Date.now());
+  await recoverJobs();
   const apps = all("SELECT * FROM app");
   const live = new Set(apps.map((a) => a.container).filter(Boolean));
   const found = (await docker(["ps", "--all", "--filter", "label=deckhand.app", "--format", "{{.Names}}"])).split("\n").filter(Boolean);

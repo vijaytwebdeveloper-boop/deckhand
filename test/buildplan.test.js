@@ -27,3 +27,11 @@ test("Dockerfile, static site and nothing", () => {
   assert.match(plan(repo({ "index.html": "" }), { port: 81 }).content, /:81/);
   for (const [files, o] of [[{}, {}], [{ "package.json": "{}" }, {}], [{ "package.json": "{" }, {}], [{}, { dockerfile: "X" }]]) assert.throws(() => plan(repo(files), { port: 1, ...o }));
 });
+test("packages are installed before the source is copied, but only when that is safe", () => {
+  const order = (pkg, more = { "package-lock.json": "{}" }) => { const c = plan(repo({ "package.json": { scripts: { start: "x", build: "y" }, ...pkg }, ...more }), { port: 1, name: "a" }).content; return c.indexOf("COPY . .") > c.indexOf("npm ci") && c.includes("COPY package.json package-lock.json ./"); };
+  assert.ok(order({}));
+  assert.ok(!order({ workspaces: ["a"] })); assert.ok(!order({ scripts: { start: "x", postinstall: "y" } }));
+  assert.ok(!order({ dependencies: { "@prisma/client": "1" } })); assert.ok(!order({ dependencies: { a: "file:./a" } })); assert.ok(!order({}, {}));
+  const next = plan(repo({ "package.json": { dependencies: { next: "1" }, scripts: { start: "x", build: "y" } } }), { port: 1, name: "crm" }).content;
+  assert.match(next, /id=next-crm,target=\/app\/\.next\/cache/); assert.equal(next.split("COPY . .").length, 2);
+});

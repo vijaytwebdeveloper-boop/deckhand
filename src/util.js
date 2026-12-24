@@ -21,6 +21,8 @@ export function unseal(sealed) {
 }
 
 export const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
+/** Shows whether something changed without revealing it. */
+export const fingerprint = (value) => crypto.createHmac("sha256", key()).update(JSON.stringify(value)).digest("hex").slice(0, 32);
 export const token = (bytes = 32) => crypto.randomBytes(bytes).toString("base64url");
 export const same = (a, b) => crypto.timingSafeEqual(Buffer.from(sha256(String(a))), Buffer.from(sha256(String(b))));
 
@@ -57,6 +59,29 @@ export function parseEnv(text) {
     env[name] = value;
   }
   return env;
+}
+
+/** Comments and empty lines are kept as { raw }, so editing single variables does not lose them. */
+export function envItems(text) {
+  return String(text ?? "").replace(/\r\n?/g, "\n").replace(/\n+$/, "").split("\n").filter((l, i, all) => all.length > 1 || l).map((line) => {
+    const [found] = Object.entries(parseEnv(line));
+    return found ? { name: found[0], value: found[1] } : { raw: line };
+  });
+}
+export function envText(items) {
+  if (!Array.isArray(items)) fail("Variables are not valid");
+  const seen = new Set();
+  const text = items.map((i) => {
+    if (typeof i?.raw === "string") return /^\s*(#[^\n\r]*)?$/.test(i.raw) ? i.raw : fail("Variables are not valid");
+    const name = String(i?.name ?? "").trim(), value = String(i?.value ?? "");
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) fail(name ? `"${name}" is not a valid name: use letters, digits and _` : "A variable has no name");
+    if (seen.has(name)) fail(`${name} is listed twice`);
+    seen.add(name);
+    if (/^[\w.,:/@%+=?&~!*$()[\]{}|;<>^-]*$/.test(value)) return `${name}=${value}`;
+    return `${name}="${value.replace(/[\\"]/g, "\\$&").replace(/\r\n?|\n/g, "\\n").replace(/\t/g, "\\t")}"`;
+  }).join("\n");
+  parseEnv(text);
+  return text;
 }
 
 export const shellQuote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
@@ -115,7 +140,7 @@ export function cleanApp(input) {
   app.health_path = s("health_path");
   if (app.health_path && !/^\/[\w./~%?&=+-]*$/.test(app.health_path)) fail("Health check path must start with /");
   app.health_seconds = Number(s("health_seconds") || 90);
-  if (!Number.isInteger(app.health_seconds) || app.health_seconds < 5 || app.health_seconds > 1800) fail("Start-up time must be 5 to 1800 seconds");
+  if (!Number.isInteger(app.health_seconds) || app.health_seconds < 2 || app.health_seconds > 1800) fail("Start-up time must be 2 to 1800 seconds");
   app.memory_mb = Number(s("memory_mb") || 0);
   if (!Number.isInteger(app.memory_mb) || app.memory_mb < 0 || (app.memory_mb && app.memory_mb < 16)) fail("Memory limit must be 0 (none) or at least 16 MB");
 

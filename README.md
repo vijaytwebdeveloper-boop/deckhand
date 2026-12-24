@@ -9,6 +9,8 @@ it builds, checks, puts it on your domain with HTTPS, and redeploys on every pus
 | Built with | Laravel, PostgreSQL, Redis | one Node.js process with SQLite, no npm packages |
 | Servers | many | one |
 
+The panel itself used 28 MB of memory after starting and 33 MB after 1000 requests (`npm run measure`, on Windows; Caddy and Docker come on top).
+
 `upstream/` is the original Coolify source, kept only for reading. It is not used and not in git; delete it whenever you like.
 
 ## Install
@@ -21,7 +23,7 @@ A Linux server (64-bit) with ports 80 and 443 free. Building a Next.js app needs
 
        sudo bash install.sh panel.example.com
 
-It installs Docker if missing, starts both containers and prints a setup code. Open the panel and use the code to choose a password.
+It checks for Docker and installs the latest version if there is none, starts both containers and prints a setup code. Open the panel and use the code to choose a password.
 Without a domain the panel is only reachable through an SSH tunnel; the script prints the command.
 
 **Update:** copy the new files and run `sudo bash install.sh` again. Apps keep running and data stays.
@@ -34,6 +36,15 @@ Without a domain the panel is only reachable through an SSH tunnel; the script p
 
 The demo works on Windows too (Node.js 24 or newer, and Git). It runs the real panel on a pretend Docker, so nothing is really deployed.
 
+## Connect GitHub
+
+Integrations > Sources > New source. The button there opens GitHub's page for a token with read access to the code; choose the repositories it may read and paste
+the token. From then on you pick repositories and branches from a list, private ones too. GitLab and Gitea / Forgejo work the same way.
+
+A source is a token, not a GitHub App as in Coolify: it needs no public address, but it expires on the date chosen at GitHub. The panel warns 14 days
+before. For deployment on push, press "Set up on GitHub" on the app's Auto deploy page; the token then also needs Webhooks: Read and write.
+Or add the webhook shown there by hand.
+
 ## Example: a Next.js app that keeps its data in a folder
 
 New app > Git repository:
@@ -41,7 +52,7 @@ New app > Git repository:
 | Field | Value |
 |---|---|
 | Repository | `https://github.com/you/your-app` |
-| Access token | only if the repository is private |
+| Source | your GitHub source; none for a public repository |
 | Domains | `app.example.com` |
 | Port | `3000` |
 | Health check path | `/login`, or another page that reads the database |
@@ -60,22 +71,42 @@ Pick a health check page that uses the database. A `/` that only redirects also 
 Apps with persistent folders are different: the old version stops first, because two versions must not write to the same files. That means a short
 pause at every deployment. If the new version fails, the old one is started again.
 
+- Same commit and same variables as a kept version: no build at all. Otherwise packages are only installed again when the lock file changed, and
+  Next.js reuses its build cache. "Rebuild from scratch" ignores all of that.
 - One deployment runs at a time. A newer one for the same app replaces one that is still waiting.
 - The last 3 images of each app are kept for "Roll back to this". A rollback does not undo changes to data.
 - Unused images and build cache are cleaned up daily.
 
+## Variables, errors and live updates
+
+- **Variables** has its own tab: add, hide, or import a whole `.env` file. Names from the repository's `.env.example` that are not set are pointed out,
+  and so are changes the running app does not use yet.
+- **Errors** lists every failed deployment with the likely cause, what to do and the lines of the log that show it. The cause is found by known
+  patterns; for anything unknown you see the end of the log.
+- Pages update by themselves: deployments, logs, apps that stop, Docker going down. Forms are left alone. If the whole server is down, an open page
+  can only say that the connection is lost.
+
 Variables are given to a generated build as a secret file. Your own Dockerfile gets the ones it declares with `ARG`, or all of them through
 `RUN --mount=type=secret,id=appenv`.
 
-## Backup
+## Backups and commands
 
-Nothing is backed up automatically. Two things matter:
+**Backups** of an app: by hand or on a schedule, with download and restore.
 
-- **The panel:** `.env` and `data/`. Without the `SECRET_KEY` in `.env`, saved variables cannot be read.
-- **App data:** Docker volumes named `dh-<app>-...`. Stop the app in the panel, then:
+- PostgreSQL and MySQL/MariaDB images are dumped with their own tools while they run. Only the one database named in the variables is copied.
+- Everything else is a copy of the persistent folders. The app is frozen during the copy, so its files fit together; visitors wait that long.
+- Connect S3-compatible storage under Integrations > Backup storage. Without it, backups are lost together with the server. 5 GB per file at most.
+- A restore first saves the present data as another backup. Folders are replaced completely, with the app stopped.
+- Backup files are not encrypted. Try a restore once before you rely on it.
 
-      docker volume ls --filter name=dh-
-      docker run --rm -v <volume>:/v:ro -v "$PWD":/b alpine tar czf /b/backup.tgz -C /v .
+**Commands** runs a command inside a running app, once or on a schedule.
+
+**The panel itself** is not backed up: keep `.env` and `data/` somewhere safe. Without the `SECRET_KEY` in `.env`, saved variables cannot be read.
+
+## Notifications
+
+Integrations > Notifications: Discord, Slack, Telegram, e-mail through Resend, or any https address. Sent when a deployment fails, an app stops by
+itself, a backup or scheduled command fails, Docker stops or the disk is over 90% full; successes too if you want. A server that is down cannot send anything.
 
 ## Security
 
@@ -83,12 +114,13 @@ Nothing is backed up automatically. Two things matter:
 - Variables, tokens and webhook secrets are encrypted in the database; the key is in `.env`.
 - All apps share one Docker network and can reach each other by name. The Redis preset has no password.
 
-## Not included
+## Not included yet
 
-Several servers, several users, Docker Compose apps, preview deployments for pull requests, scheduled backups, notifications, a web terminal and
-Coolify's service catalogue. If you need those, use Coolify itself.
+Docker Compose apps, Coolify's service catalogue, preview deployments for pull requests, private image registries, an interactive web terminal,
+several users and several servers. If you need those now, use Coolify itself.
 
 ## Code
 
-`src/deploy.js` queue, build, rollout, recovery · `src/buildplan.js` build detection · `src/proxy.js` Caddy · `src/server.js` API, sign-in, webhook ·
+`src/deploy.js` queue, build, rollout, recovery · `src/buildplan.js` build detection · `src/proxy.js` Caddy · `src/sources.js` GitHub, GitLab, Gitea · `src/jobs.js` backups and commands · `src/s3.js` · `src/cron.js` ·
+`src/notify.js` messages · `src/diagnose.js` error causes · `src/live.js`, `src/watch.js` live updates · `src/server.js` API, sign-in, webhook ·
 `public/` interface · `test/fake/` the pretend Docker

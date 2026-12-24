@@ -9,7 +9,9 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test --test-concurrency=4 \"test/*.test.js\"",
-    "demo": "node test/fake/demo.js"
+    "test": "node --test --test-concurrency=8 \"test/*.test.js\"",
+    "demo": "node test/fake/demo.js",
+    "test:install": "bash test/install.test.sh",
+    "measure": "node test/fake/measure.js"
   }
 }

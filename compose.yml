@@ -26,6 +26,9 @@ services:
     image: caddy:2-alpine
     container_name: deckhand-proxy
     restart: unless-stopped
+    environment:
+      # Go gives memory back earlier when it gets near this. Not a hard limit.
+      GOMEMLIMIT: 48MiB
     ports: ["80:80", "443:443", "443:443/udp"]
     volumes:
       - ./data/caddy:/etc/caddy:ro
