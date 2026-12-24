@@ -1,0 +1,39 @@
+# Started by install.sh, which writes .env next to this file.
+name: deckhand
+services:
+  panel:
+    build: .
+    container_name: deckhand-panel
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 20s
+    environment:
+      SECRET_KEY: ${SECRET_KEY:?run install.sh first}
+      SETUP_CODE: ${SETUP_CODE:?run install.sh first}
+      PANEL_DOMAIN: ${PANEL_DOMAIN:-}
+    volumes:
+      # Gives the panel full control of Docker, which means root on this server.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/data
+    ports:
+      # Local only. From outside use PANEL_DOMAIN, or an SSH tunnel.
+      - "127.0.0.1:8000:8000"
+    networks: [deckhand]
+    logging: &logging
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+  proxy:
+    image: caddy:2-alpine
+    container_name: deckhand-proxy
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./data/caddy:/etc/caddy:ro
+      - caddy-data:/data
+    networks: [deckhand]
+    logging: *logging
+networks:
+  deckhand:
+    name: deckhand
+volumes:
+  caddy-data:
