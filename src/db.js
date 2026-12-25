@@ -8,6 +8,7 @@ export function disk() {
   return [dataDir, "/"].map((p) => fs.statfsSync(p)).map((d) => ({ free: d.bavail * d.bsize, total: d.blocks * d.bsize })).sort((a, b) => a.free - b.free)[0];
 }
 fs.mkdirSync(path.join(dataDir, "logs"), { recursive: true, mode: 0o700 });
+fs.chmodSync(dataDir, 0o700);
 
 export const db = new DatabaseSync(path.join(dataDir, "deckhand.db"));
 db.exec(`
@@ -52,13 +53,20 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, config TEXT NOT NULL,
     success INTEGER NOT NULL, enabled INTEGER NOT NULL, error TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS user (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL, password TEXT NOT NULL, created INTEGER NOT NULL, seen INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS server (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, user TEXT NOT NULL, port INTEGER NOT NULL, error TEXT NOT NULL, checked INTEGER NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS deployment_app ON deployment(app_id, id);
 `);
 
 // Columns added after the first version.
 for (const [table, column, type] of [
   ["app", "source_id", "INTEGER"], ["app", "live_config", "TEXT"], ["app", "expected_env", "TEXT NOT NULL DEFAULT '[]'"],
-  ...["build_command", "start_command", "publish_dir"].map((c) => ["app", c, "TEXT NOT NULL DEFAULT ''"]),
+  ["app", "server_id", "INTEGER"], ["app", "redirect", "INTEGER NOT NULL DEFAULT 0"], ["app", "body_mb", "INTEGER NOT NULL DEFAULT 0"], ["app", "env_scope", "TEXT NOT NULL DEFAULT '{}'"], ["session", "user_id", "INTEGER"], ["deployment", "by", "TEXT"],
+  ...["compose_file", "service", "auth_user", "auth_hash", "caddy_extra", "build_command", "start_command", "publish_dir"].map((c) => ["app", c, "TEXT NOT NULL DEFAULT ''"]),
   ["deployment", "build_key", "TEXT"], ["deployment", "fresh", "INTEGER NOT NULL DEFAULT 0"], ["deployment", "diagnosis", "TEXT"],
 ]) {
   if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);

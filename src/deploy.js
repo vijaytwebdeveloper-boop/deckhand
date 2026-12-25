@@ -11,7 +11,10 @@ import { locked, withApp } from "./lock.js";
 import { deleteBackupsOf, recoverJobs } from "./jobs.js";
 import { gitLogin } from "./sources.js";
 import { applyProxy } from "./proxy.js";
-import { UserError, fingerprint, parseEnv, shellQuote, splitMounts, unseal, volumeName } from "./util.js";
+import { envOf, configOf } from "./env.js";
+import { HELPER, forgetAllStacks, forgetStack, prepareStack, stackDown, stackId, stackInfo, stackLogs, stackStop, stackUp } from "./stack.js";
+import { onServer, serverHere } from "./where.js";
+import { UserError, fingerprint, shellQuote, splitMounts, volumeName } from "./util.js";
 
 const KEEP_IMAGES = 3, KEEP_DEPLOYMENTS = 50, STOP_SECONDS = 30, MAX_LOG = 5_000_000;
 const workDir = path.join(dataDir, "work");
@@ -23,14 +26,12 @@ const appById = (id) => get("SELECT * FROM app WHERE id = ?", id);
 let current = null; // { id, app_id, abort }
 let ready = false, pumping = false, closing = false, idle = Promise.resolve();
 
-/** What a restart applies. The panel compares this with what the running version was started with. */
-export const configOf = (app) => fingerprint([unseal(app.env), app.port, app.mounts, app.memory_mb]);
 export const busy = (appId) => !!get("SELECT 1 FROM deployment WHERE app_id = ? AND status IN ('queued', 'running')", appId);
 
 /** Adds a deployment. One that still waits for the same app is replaced: only the newest matters. */
-export function enqueue(appId, reason, { image = null, rollbackOf = null, fresh = false } = {}) {
+export function enqueue(appId, reason, { image = null, rollbackOf = null, fresh = false, by = null } = {}) {
   run("UPDATE deployment SET status = 'cancelled', error = 'Replaced by a newer deployment', finished = ? WHERE app_id = ? AND status = 'queued'", Date.now(), appId);
-  const id = insert("deployment", { app_id: appId, reason, image, rollback_of: rollbackOf, fresh: fresh ? 1 : 0, created: Date.now() });
+  const id = insert("deployment", { app_id: appId, reason, image, rollback_of: rollbackOf, fresh: fresh ? 1 : 0, by, created: Date.now() });
   changed();
   pump();
   return id;
@@ -47,7 +48,7 @@ export function pump() {
   pumping = true;
   idle = (async () => {
     let d;
-    while (!closing && (d = get("SELECT * FROM deployment WHERE status = 'queued' ORDER BY id LIMIT 1"))) await deploy(d);
+    while (!closing && (d = get("SELECT * FROM deployment WHERE status = 'queued' ORDER BY id LIMIT 1"))) await onServer(appById(d.app_id).server_id, () => deploy(d));
   })().catch((e) => console.error("Deployment queue:", e)).finally(() => { pumping = false; });
 }
 
@@ -74,10 +75,10 @@ async function deploy(d) {
   const log = (s) => raw(`==> ${s}\n`);
   const app = appById(d.app_id);
   try {
-    const env = parseEnv(unseal(app.env));
+    const env = envOf(app);
     const image = await prepareImage(app, d, env, { log, raw, signal: abort.signal });
     if (locked(app.id)) log("Waiting for a backup or restore to finish");
-    await withApp(app.id, () => rollOut(app, d, image, env, { log, raw, signal: abort.signal }));
+    await withApp(app.id, () => (stackId(image) ? rollOutStack(appById(app.id), image, { log, raw, signal: abort.signal }) : rollOut(app, d, image, env.run, { log, raw, signal: abort.signal })));
     update("deployment", d.id, { status: "live", finished: Date.now() });
     log(`Live after ${seconds(started)}.`);
     notice({ kind: "ok", text: `${app.name} is live`, link: `#/deployment/${d.id}` });
@@ -97,7 +98,7 @@ async function deploy(d) {
 
 // ---- image ----
 
-async function prepareImage(app, d, env, { log, raw, signal }) {
+async function prepareImage(app, d, { build: env, run: runEnv }, { log, raw, signal }) {
   if (d.image) {
     log(`Using the existing image ${d.image}`);
     return d.image;
@@ -121,6 +122,14 @@ async function prepareImage(app, d, env, { log, raw, signal }) {
     const [sha, message] = (await exec("git", ["-C", src, "log", "-1", "--format=%H%n%s"])).split("\n");
     update("deployment", d.id, { commit_sha: sha, commit_message: message.slice(0, 200) });
     log(`Commit ${sha.slice(0, 7)}: ${message}`);
+
+    if (app.type === "compose") {
+      await makeRoom(log);
+      update("app", app.id, { expected_env: JSON.stringify(expectedEnv(path.join(src, app.base_dir))) });
+      const image = await prepareStack(app, d, src, { run: { ...env, ...runEnv } }, { log, raw, signal });
+      update("deployment", d.id, { image });
+      return image;
+    }
 
     const root = fs.realpathSync(src);
     const dir = path.join(root, app.base_dir);
@@ -213,7 +222,7 @@ async function rollOut(app, d, image, env, { log, raw, signal }) {
     await waitHealthy(app, name, { log, signal });
     // Only now: a version that crashes while starting must stay down instead of restarting forever.
     await docker(["update", "--restart", "unless-stopped", name]);
-    await applyProxy({ app_id: app.id, container: name, port: app.port });
+    await applyProxy({ app_id: app.id, container: name, port: app.port }, { server: app.server_id });
     update("app", app.id, { container: name, live_port: app.port, stopped: 0, live_config: configOf(app) });
     live = true;
   } finally {
@@ -231,6 +240,31 @@ async function rollOut(app, d, image, env, { log, raw, signal }) {
     log("Removing the old version");
     await stopContainer(old).catch(() => {});
     await docker(["rm", "--force", old]).catch((e) => log(`Warning: ${e.message}`));
+  }
+}
+
+/** Docker Compose replaces the containers itself, so there is a short pause. When the new version fails, the previous files are started again. */
+async function rollOutStack(app, image, { log, raw, signal }) {
+  const { container, port } = stackInfo(app, image);
+  const old = get("SELECT image FROM deployment WHERE app_id = ? AND status = 'live' AND image LIKE 'stack:%' ORDER BY id DESC LIMIT 1", app.id)?.image;
+  signal.throwIfAborted();
+  let live = false;
+  try {
+    log("Starting the services");
+    await stackUp(app, image, { onOutput: raw, signal });
+    await waitHealthy({ ...app, port }, container, { log, signal });
+    await applyProxy({ app_id: app.id, container, port }, { server: app.server_id });
+    update("app", app.id, { container, live_port: port, port, stopped: 0, live_config: configOf({ ...app, port }) });
+    live = true;
+  } finally {
+    if (!live) {
+      const tail = await stackLogs(app, 25).catch(() => "");
+      if (tail) { log("Last output of the services:"); raw(tail.endsWith("\n") ? tail : `${tail}\n`); }
+      if (app.container && old) {
+        log("Starting the previous version again");
+        await stackUp(app, old).then(() => (app.stopped ? stackStop(app) : null)).catch((e) => log(`The previous version did not start: ${e.message}`));
+      } else await stackDown(app, false).catch(() => {});
+    }
   }
 }
 
@@ -254,7 +288,12 @@ async function waitHealthy(app, name, { log, signal }) {
 }
 
 /** true, or the reason it is not healthy. Runs from the panel, so the image needs no curl or wget. */
-function probe(host, port, healthPath) {
+async function probe(host, port, healthPath) {
+  // Names of containers on another server only mean something there, so its proxy asks.
+  if (serverHere()) {
+    return docker(["exec", "deckhand-proxy", ...(healthPath ? ["wget", "-q", "-T", "5", "-O", "/dev/null", "-U", "deckhand-health", `http://${host}:${port}${healthPath}`] : ["nc", "-z", "-w", "3", host, String(port)])], { timeout: 20_000 })
+      .then(() => true, (e) => (/HTTP\/\S+ (\d+)/.test(e.message) ? `HTTP status ${/HTTP\/\S+ (\d+)/.exec(e.message)[1]} at ${healthPath}` : /refused/i.test(e.message) ? "ECONNREFUSED" : "no answer"));
+  }
   return new Promise((resolve) => {
     if (!healthPath) {
       const s = net.connect({ host, port, timeout: 3000 }, () => { s.destroy(); resolve(true); });
@@ -273,34 +312,46 @@ function probe(host, port, healthPath) {
 
 const refuseBusy = (app) => { if (busy(app.id)) throw new UserError("A deployment of this app is running. Wait for it or cancel it first."); if (locked(app.id)) throw new UserError("A backup or restore of this app is running. Wait for it first."); };
 
-export async function stopApp(app) {
+export const stopApp = (app) => onServer(app.server_id, () => stopHere(app));
+async function stopHere(app) {
   refuseBusy(app);
   if (!app.container) throw new UserError("This app is not deployed yet");
   update("app", app.id, { stopped: 1 });
-  await applyProxy();
-  await stopContainer(app.container);
+  await applyProxy(undefined, { server: app.server_id });
+  await (app.type === "compose" ? stackStop(app) : stopContainer(app.container));
 }
 
 /** Same image, new container: also applies changed settings and variables. */
-export function restartApp(app) {
+export function restartApp(app, by) {
   const d = get("SELECT * FROM deployment WHERE app_id = ? AND status = 'live' AND image IS NOT NULL ORDER BY id DESC LIMIT 1", app.id);
   if (!d) throw new UserError("Deploy this app first");
-  return again(app, d, "Restart");
+  // The variables are part of a Compose app's files, so these are written anew.
+  if (app.type === "compose" && app.live_config !== configOf(app)) return enqueue(app.id, "Restart with changed settings", { by });
+  return again(app, d, "Restart", by);
 }
-export function rollback(app, deploymentId) {
+export function rollback(app, deploymentId, by) {
   const d = get("SELECT * FROM deployment WHERE id = ? AND app_id = ? AND status = 'live' AND image IS NOT NULL", deploymentId, app.id);
   if (!d) throw new UserError("The image of this deployment is no longer kept");
-  return again(app, d, `Rollback to #${d.id}`);
+  return again(app, d, `Rollback to #${d.id}`, by);
 }
-function again(app, d, reason) {
-  const id = enqueue(app.id, reason, { image: d.image, rollbackOf: d.id });
+function again(app, d, reason, by) {
+  const id = enqueue(app.id, reason, { image: d.image, rollbackOf: d.id, by });
   update("deployment", id, { commit_sha: d.commit_sha, commit_message: d.commit_message });
   return id;
 }
 
-export async function deleteApp(app, withData) {
+/** What the app prints. */
+export const appLogs = (app) => onServer(app.server_id, () => (app.type === "compose" ? stackLogs(app, 300) : docker(["logs", "--tail", "500", "--timestamps", app.container], { merge: true, timeout: 15_000 })));
+
+export const deleteApp = (app, withData) => onServer(app.server_id, () => deleteHere(app, withData));
+async function deleteHere(app, withData) {
   refuseBusy(app);
   update("app", app.id, { stopped: 1 }); // going down on purpose
+  if (app.type === "compose") {
+    await stackDown(app, withData);
+    for (const { image } of all("SELECT DISTINCT image FROM deployment WHERE app_id = ? AND image LIKE 'stack:%'", app.id)) await forgetStack(app, stackId(image));
+    forgetAllStacks(app);
+  }
   const names = (await docker(["ps", "--all", "--filter", `label=deckhand.app=${app.id}`, "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   if (app.container && names.includes(app.container)) await stopContainer(app.container).catch(() => {});
   for (const n of names) await docker(["rm", "--force", n]);
@@ -310,7 +361,7 @@ export async function deleteApp(app, withData) {
   for (const { image } of images) await docker(["image", "rm", image]).catch(() => {});
   for (const { id } of all("SELECT id FROM deployment WHERE app_id = ?", app.id)) fs.rmSync(logFile(id), { force: true });
   run("DELETE FROM app WHERE id = ?", app.id);
-  await applyProxy();
+  await applyProxy(undefined, { server: app.server_id });
 }
 
 /** Keeps the live image and the newest few for rollbacks. */
@@ -320,6 +371,7 @@ async function cleanup(app) {
   for (const d of all("SELECT image FROM deployment WHERE app_id = ? AND status = 'queued' AND image IS NOT NULL", app.id)) kept.add(d.image);
   for (const { image } of all("SELECT DISTINCT image FROM deployment WHERE app_id = ? AND image IS NOT NULL", app.id)) {
     if (kept.has(image)) continue;
+    if (stackId(image)) await forgetStack(app, stackId(image));
     if (image.startsWith("deckhand/")) await docker(["image", "rm", image]).catch(() => {});
     run("UPDATE deployment SET image = NULL WHERE app_id = ? AND image = ?", app.id, image);
   }
@@ -330,18 +382,22 @@ async function cleanup(app) {
 /** A small disk fills up within a few builds. Better a slower build than one that stops halfway. */
 const LOW_DISK = 3e9;
 async function makeRoom(log) {
-  const before = disk().free;
+  const free = async () => (serverHere() ? Number((await docker(["run", "--rm", "--network", "none", "--entrypoint", "df", HELPER, "-Pk", "/"], { timeout: 60_000 })).trim().split("\n").at(-1).split(/\s+/)[3]) * 1024 : disk().free);
+  const before = await free();
   if (before > LOW_DISK) return;
   log(`Only ${(before / 1e9).toFixed(1)} GB free: removing old build cache`);
   try {
     await docker(["image", "prune", "--force"], { timeout: 300_000 });
     await docker(["builder", "prune", "--all", "--force"], { timeout: 300_000 });
-    log(`${(disk().free / 1e9).toFixed(1)} GB free now`);
+    log(`${((await free()) / 1e9).toFixed(1)} GB free now`);
   } catch (e) { log(`Warning: ${e.message}`); }
 }
 
 /** Daily: untagged images and build cache nobody used for a week. Nothing that belongs to a container or a volume. */
 export async function prune() {
+  for (const id of [0, ...all("SELECT id FROM server").map((s) => s.id)]) await onServer(id, pruneHere).catch((e) => console.error("Prune:", e.message));
+}
+async function pruneHere() {
   if (current) return;
   await docker(["image", "prune", "--force"], { timeout: 600_000 });
   await docker(["builder", "prune", "--force", "--filter", "until=168h"], { timeout: 600_000 });
@@ -355,14 +411,25 @@ async function reconcile() {
   // A build that was cut off leaves its source and variables behind.
   fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 3 });
   const cut = "The panel restarted during this deployment";
+  const interrupted = all("SELECT a.* FROM deployment d JOIN app a ON a.id = d.app_id WHERE d.status = 'running' AND a.type = 'compose' AND a.container IS NOT NULL AND a.stopped = 0");
   run("UPDATE deployment SET status = 'failed', error = ?, diagnosis = ?, finished = ? WHERE status = 'running'", cut, JSON.stringify(diagnose(cut)), Date.now());
   await recoverJobs();
-  const apps = all("SELECT * FROM app");
+  // Half started services go back to the last version that worked.
+  for (const a of interrupted) {
+    const { image } = get("SELECT image FROM deployment WHERE app_id = ? AND status = 'live' AND image IS NOT NULL ORDER BY id DESC LIMIT 1", a.id) ?? {};
+    if (stackId(image)) await onServer(a.server_id, () => stackUp(a, image)).catch((e) => console.error(`${a.name}: ${e.message}`));
+  }
+  // An unreachable server must not hold up the others.
+  await Promise.all([0, ...all("SELECT id FROM server").map((s) => s.id)].map((id) => onServer(id, () => reconcileServer(id)).catch((e) => { if (!id) throw e; console.error(`Server ${id}: ${e.message}`); })));
+}
+async function reconcileServer(id) {
+  const apps = all("SELECT * FROM app WHERE COALESCE(server_id, 0) = ?", id);
   const live = new Set(apps.map((a) => a.container).filter(Boolean));
   const found = (await docker(["ps", "--all", "--filter", "label=deckhand.app", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
-  for (const n of found) if (!live.has(n)) await docker(["rm", "--force", n]);
+  const compose = new Set(apps.filter((a) => a.type === "compose").map((a) => `dh-${a.name}-`));
+  for (const n of found) if (!live.has(n) && ![...compose].some((p) => n.startsWith(p) && /-1$/.test(n) && !apps.some((a) => a.type !== "compose" && n === a.container))) await docker(["rm", "--force", n]);
   for (const a of apps) {
     if (a.container && !a.stopped) await docker(["start", a.container]).catch((e) => console.error(`${a.name} did not start: ${e.message}`));
   }
-  await applyProxy(undefined, { force: true }).catch((e) => console.error(e.message));
+  await applyProxy(undefined, { force: true, server: id }).catch((e) => console.error(e.message));
 }

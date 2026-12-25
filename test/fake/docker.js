@@ -27,7 +27,18 @@ async function stop(c) {
 }
 
 const [cmd, sub] = args;
-if (cmd === "buildx") {
+if (cmd === "compose") {
+  // Only the main service is a real process. The file is JSON already.
+  const file = opts("--file")[0], p = opts("--project-name")[0];
+  if (args.includes("config")) process.stdout.write(fs.readFileSync(file, "utf8").replaceAll("$DIR", path.dirname(file)));
+  else if (args.includes("up")) {
+    const f = read(file), main = f["x-deckhand"].main, s = f.services[main], name = `${p}-${main}-1`;
+    fs.writeFileSync(at("stack.json"), JSON.stringify(f));
+    if (fs.existsSync(cfile(name))) await stop(read(cfile(name)));
+    await start({ name, ip: "127.0.0.11", env: { PORT: s.ports?.[0] ?? f["x-deckhand"].port, ...s.environment }, volumes: [], app: s.labels["deckhand.app"], ...JSON.parse(s.environment?.FAKE ?? "{}") });
+  } else if (["stop", "down"].some((x) => args.includes(x))) for (const n of fs.readdirSync(at("containers")).filter((n) => n.startsWith(`${p}-`) && n.endsWith(".json"))) { await stop(read(at("containers", n))); if (args.includes("down")) fs.rmSync(at("containers", n)); }
+} else if (args.includes("hash-password")) console.log("$2a$14$fake");
+else if (cmd === "buildx") {
   const dir = args.at(-1);
   const app = read(path.join(dir, "fake.json"));
   console.log(fs.readFileSync(opts("--file")[0], "utf8"));
@@ -71,6 +82,7 @@ if (cmd === "buildx") {
 } else if (cmd === "start") { const c = container(sub); if (!alive(c.pid)) await start(c);
 } else if (cmd === "stop") await stop(container(args.at(-1)));
 else if (cmd === "rm") { const n = args.at(-1); if (fs.existsSync(cfile(n))) { await stop(read(cfile(n))); fs.rmSync(cfile(n)); } }
+else if ((cmd === "inspect" || cmd === "logs") && args.at(-1) === "deckhand-proxy") console.log(cmd === "logs" ? "ready" : JSON.stringify({ Running: true }));
 else if (cmd === "inspect") { const up = alive(container(args.at(-1)).pid); console.log(JSON.stringify({ Running: up, ExitCode: up ? 0 : 1 }));
 } else if (cmd === "logs") process.stdout.write(fs.readFileSync(at("containers", `${args.at(-1)}.log`)));
 else if (cmd === "ps") {

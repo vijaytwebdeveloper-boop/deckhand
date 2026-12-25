@@ -6,8 +6,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import { all, disk, get, insert, logFile, run, setSetting, setting, update } from "./db.js";
-import { docker } from "./exec.js";
-import { busy, cancel, configOf, defaultBranch, deleteApp, enqueue, prune, recover, restartApp, rollback, shutdown, stopApp } from "./deploy.js";
+import { appLogs, busy, cancel, defaultBranch, deleteApp, enqueue, prune, recover, restartApp, rollback, shutdown, stopApp } from "./deploy.js";
 import { changed, notice, subscribe } from "./live.js";
 import { addHook, branches, checkBelongs, checkSource, checkSources, deleteSource, listSources, repositories, saveSource } from "./sources.js";
 import { backup, backupFile, backupKind, command, deleteBackup, restore, saveSchedule, saveStorage, startSchedules, storage, zone } from "./jobs.js";
@@ -15,8 +14,12 @@ import { checkZone } from "./cron.js";
 import { deleteChannel, listChannels, saveChannel, testChannel } from "./notify.js";
 import { containerStates } from "./socket.js";
 import { watch } from "./watch.js";
-import { applyProxy, appsDomain, panelDomain } from "./proxy.js";
-import { UserError, checkPassword, cleanApp, envItems, envText, hashPassword, parseDomains, parseEnv, same, seal, sha256, token, unseal } from "./util.js";
+import { onServer } from "./where.js";
+import { applyProxy, appsDomain, hashFor, panelDomain, proxyInfo, restartProxy } from "./proxy.js";
+import { addServer, checkServer, deleteServer, listServers, pollServers, publicKey, remoteStates } from "./servers.js";
+import { addUser, changeOwnPassword, changeUser, deleteUser, listUsers, needsSetup, resetAdmins, setUp, signInAs } from "./users.js";
+import { cleanScope, configOf, saveShared, scopeOf, sharedItems } from "./env.js";
+import { UserError, cleanApp, envItems, envText, parseDomains, parseEnv, same, seal, sha256, token, unseal } from "./util.js";
 
 const SESSION_DAYS = 14;
 const publicDir = path.join(import.meta.dirname, "..", "public");
@@ -66,11 +69,12 @@ function sessionId(req) {
   const c = String(req.headers.cookie ?? "").split(";").map((s) => s.trim()).find((s) => s.startsWith(`${name}=`));
   return c ? sha256(c.slice(name.length + 1)) : null;
 }
-const signedIn = (req) => { const id = sessionId(req); return !!id && !!get("SELECT 1 FROM session WHERE id = ? AND expires > ?", id, Date.now()); };
-function startSession(req) {
+const signedIn = (req) => { const id = sessionId(req); return (id && get("SELECT u.* FROM session s JOIN user u ON u.id = s.user_id WHERE s.id = ? AND s.expires > ?", id, Date.now())) || null; };
+function startSession(req, user) {
   const t = token();
   run("DELETE FROM session WHERE expires < ?", Date.now());
-  run("INSERT INTO session (id, expires) VALUES (?, ?)", sha256(t), Date.now() + SESSION_DAYS * 86400_000);
+  run("INSERT INTO session (id, expires, user_id) VALUES (?, ?, ?)", sha256(t), Date.now() + SESSION_DAYS * 86400_000, user);
+  update("user", user, { seen: Date.now() });
   return { "set-cookie": `${cookieName(req)}=${t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}${isHttps(req) ? "; Secure" : ""}` };
 }
 
@@ -82,10 +86,12 @@ function sameOrigin(req) {
 // ---- API ----
 const appOr404 = (id) => get("SELECT * FROM app WHERE id = ?", Number(id)) ?? (() => { throw new HttpError(404, "App not found"); })();
 
+/** 0 is the server the panel runs on. */
+const serverOr404 = (id) => (Number(id) === 0 ? 0 : get("SELECT id FROM server WHERE id = ?", Number(id))?.id ?? (() => { throw new HttpError(404, "Server not found"); })());
 const jobOr404 = (id) => get("SELECT * FROM job WHERE id = ?", Number(id)) ?? (() => { throw new HttpError(404, "Not found"); })();
 const sourceOr404 = (id) => get("SELECT * FROM source WHERE id = ?", Number(id)) ?? (() => { throw new HttpError(404, "Source not found"); })();
 function sourceFor(app, body) {
-  if (app.type !== "git" || !Number(body.source_id)) return null;
+  if (app.type === "image" || !Number(body.source_id)) return null;
   const s = sourceOr404(body.source_id);
   checkBelongs(s, app.repo);
   return s.id;
@@ -104,7 +110,7 @@ function checkDomains(app, id = 0) {
 
 /** Secrets are only sent when the settings are opened, never in lists. */
 function present(a) {
-  const { env, git_token, hook_secret, live_config, expected_env, ...rest } = a;
+  const { env, git_token, hook_secret, live_config, expected_env, env_scope, auth_hash, caddy_extra, ...rest } = a;
   return { ...rest, pending: !!a.container && !a.stopped && !!live_config && live_config !== configOf(a), busy: busy(a.id), last: get("SELECT id, status, reason, commit_sha, commit_message, error, created, finished FROM deployment WHERE app_id = ? ORDER BY id DESC LIMIT 1", a.id) ?? null };
 }
 
@@ -121,7 +127,7 @@ function readFrom(file, from) {
 let states = null;
 function statesNow() {
   states ??= containerStates().finally(() => { states = null; });
-  return states;
+  return states.then((here) => ({ ...remoteStates, ...here }));
 }
 
 /** The newest failure of an app stays open until a later deployment succeeds. A restart only runs the old version again. */
@@ -129,6 +135,19 @@ const OPEN = "d.status = 'failed' AND NOT EXISTS (SELECT 1 FROM deployment n WHE
 const withDiagnosis = (d) => ({ ...d, diagnosis: d.diagnosis ? JSON.parse(d.diagnosis) : null });
 
 const routes = [
+  ["GET", /^\/api\/users$/, async () => ({ users: listUsers() })],
+  ["POST", /^\/api\/users$/, async (_, body) => ({ id: addUser(body) })],
+  ["POST", /^\/api\/users\/(\d+)$/, async ([id], body) => { changeUser(id, body); return {}; }],
+  ["POST", /^\/api\/users\/(\d+)\/delete$/, async ([id]) => { deleteUser(id); return {}; }],
+  ["GET", /^\/api\/servers$/, async (_, __, ___, me) => ({ servers: listServers(), ...(me.role === "admin" ? { key: await publicKey() } : {}) })],
+  ["POST", /^\/api\/servers$/, async (_, body) => ({ id: await addServer(body) })],
+  ["POST", /^\/api\/servers\/(\d+)\/check$/, async ([id]) => { await checkServer(Number(id)); return {}; }],
+  ["POST", /^\/api\/servers\/(\d+)\/delete$/, async ([id], body) => { await deleteServer(Number(id), body.force === true); return {}; }],
+  ["GET", /^\/api\/proxy\/(\d+)$/, async ([id]) => proxyInfo(serverOr404(id))],
+  ["POST", /^\/api\/proxy\/(\d+)\/restart$/, async ([id]) => { await restartProxy(serverOr404(id)); return {}; }],
+  ["POST", /^\/api\/proxy\/(\d+)\/reload$/, async ([id]) => { await applyProxy(undefined, { force: true, server: serverOr404(id) }); return {}; }],
+  ["GET", /^\/api\/shared$/, async (_, __, ___, me) => ({ items: sharedItems().map((i) => (me.role === "admin" ? i : { name: i.name })) })],
+  ["POST", /^\/api\/shared$/, async (_, body) => { saveShared(body.items); return {}; }],
   ["GET", /^\/api\/errors$/, async () => ({
     errors: all(`SELECT d.id, d.app_id, a.name AS app, d.reason, d.commit_sha, d.commit_message, d.error, d.diagnosis, d.finished, (${OPEN}) AS open
       FROM deployment d JOIN app a ON a.id = d.app_id WHERE d.status = 'failed' ORDER BY d.id DESC LIMIT 50`).map(withDiagnosis),
@@ -183,49 +202,59 @@ const routes = [
       panelDomain: panelDomain(), appsDomain: appsDomain(), openErrors: get(`SELECT COUNT(*) AS n FROM deployment d WHERE ${OPEN}`).n,
     };
   }],
-  ["POST", /^\/api\/apps$/, async (_, body) => {
+  ["POST", /^\/api\/apps$/, async (_, body, __, me) => {
     const app = cleanApp(body);
     checkDomains(app);
     if (get("SELECT 1 FROM app WHERE name = ?", app.name)) throw new UserError("An app with this name exists");
     parseEnv(body.env);
-    const values = { ...app, source_id: sourceFor(app, body), env: seal(String(body.env ?? "")), git_token: body.git_token ? seal(String(body.git_token).trim()) : "", hook_secret: seal(token()) };
-    if (app.type === "git" && !String(body.branch ?? "").trim()) {
+    const values = { ...app, server_id: serverOr404(body.server_id || 0) || null, source_id: sourceFor(app, body), env: seal(String(body.env ?? "")), git_token: body.git_token ? seal(String(body.git_token).trim()) : "", hook_secret: seal(token()) };
+    if (app.type !== "image" && !String(body.branch ?? "").trim()) {
       values.branch = await defaultBranch(values);
       if (get("SELECT 1 FROM app WHERE name = ?", app.name)) throw new UserError("An app with this name exists");
     }
     const id = insert("app", values);
-    return { id, deployment: body.deploy ? enqueue(id, "First deployment") : null };
+    return { id, deployment: body.deploy ? enqueue(id, "First deployment", { by: me.name }) : null };
   }],
-  ["GET", /^\/api\/apps\/(\d+)$/, async ([id]) => {
-    const a = appOr404(id);
+  ["GET", /^\/api\/apps\/(\d+)$/, async ([id], _, __, me) => {
+    const a = appOr404(id), scope = scopeOf(a);
     return {
-      ...present(a), env: unseal(a.env), env_items: envItems(unseal(a.env)), expected_env: JSON.parse(a.expected_env), has_token: !!a.git_token, hook_secret: unseal(a.hook_secret),
-      deployments: all("SELECT id, status, reason, commit_sha, commit_message, error, diagnosis, created, started, finished, image IS NOT NULL AND status = 'live' AS can_rollback FROM deployment WHERE app_id = ? ORDER BY id DESC LIMIT 50", a.id).map(withDiagnosis),
+      ...present(a), expected_env: JSON.parse(a.expected_env), has_token: !!a.git_token,
+      ...(me.role === "viewer" ? {} : { caddy_extra: a.caddy_extra, env_items: envItems(unseal(a.env)).map((i) => (scope[i.name] ? { ...i, scope: scope[i.name] } : i)), hook_secret: unseal(a.hook_secret) }),
+      deployments: all("SELECT id, status, reason, by, commit_sha, commit_message, error, diagnosis, created, started, finished, image IS NOT NULL AND status = 'live' AS can_rollback FROM deployment WHERE app_id = ? ORDER BY id DESC LIMIT 50", a.id).map(withDiagnosis),
     };
   }],
-  ["POST", /^\/api\/apps\/(\d+)$/, async ([id], body) => {
+  ["POST", /^\/api\/apps\/(\d+)$/, async ([id], body, _, me) => {
     const old = appOr404(id);
     // The name is part of the volume names, so it stays.
     const app = cleanApp({ ...body, name: old.name, type: old.type });
     checkDomains(app, old.id);
     const values = { ...app, source_id: sourceFor(app, body), auto_deploy: body.auto_deploy ? 1 : 0 };
+    // Raw rules can publish files of the proxy itself, so only an admin writes them.
+    if (me.role === "admin" && body.caddy_extra !== undefined) values.caddy_extra = String(body.caddy_extra).replace(/\r\n?/g, "\n").trim().slice(0, 10_000);
+    if (body.auth_user !== undefined) {
+      const name = String(body.auth_user).trim(), password = String(body.auth_password ?? "");
+      if (name && !/^[\w.@-]{1,60}$/.test(name)) throw new UserError("Password protection: the name may have letters, digits and . _ @ -");
+      if (name && !password && !old.auth_hash) throw new UserError("Password protection needs a password too");
+      Object.assign(values, { auth_user: name, auth_hash: !name ? "" : password ? await onServer(old.server_id, () => hashFor(password)) : old.auth_hash });
+    }
     if (body.git_token) values.git_token = seal(String(body.git_token).trim());
     else if (body.clear_token || (old.repo && new URL(app.repo).origin !== new URL(old.repo).origin)) values.git_token = "";
     update("app", old.id, values);
-    try { await applyProxy(); } catch (e) {
-      update("app", old.id, { domains: old.domains });
-      throw new UserError(`Saved, except for the domains. ${e.message}`);
+    try { await applyProxy(undefined, { server: old.server_id }); } catch (e) {
+      const { domains, redirect, body_mb, auth_user, auth_hash, caddy_extra } = old;
+      update("app", old.id, { domains, redirect, body_mb, auth_user, auth_hash, caddy_extra });
+      throw new UserError(`Saved, except for the domains and proxy settings. ${e.message}`);
     }
     return {};
   }],
   ["POST", /^\/api\/apps\/(\d+)\/env$/, async ([id], body) => {
-    update("app", appOr404(id).id, { env: seal(envText(body.items)) });
+    update("app", appOr404(id).id, { env: seal(envText(body.items)), env_scope: cleanScope(body.items) });
     return {};
   }],
-  ["POST", /^\/api\/apps\/(\d+)\/deploy$/, async ([id], body) => ({ deployment: enqueue(appOr404(id).id, body.fresh ? "Rebuild from scratch" : "Started by hand", { fresh: body.fresh === true }) })],
-  ["POST", /^\/api\/apps\/(\d+)\/restart$/, async ([id]) => ({ deployment: restartApp(appOr404(id)) })],
+  ["POST", /^\/api\/apps\/(\d+)\/deploy$/, async ([id], body, _, me) => ({ deployment: enqueue(appOr404(id).id, body.fresh ? "Rebuild from scratch" : "Started by hand", { fresh: body.fresh === true, by: me.name }) })],
+  ["POST", /^\/api\/apps\/(\d+)\/restart$/, async ([id], _, __, me) => ({ deployment: restartApp(appOr404(id), me.name) })],
   ["POST", /^\/api\/apps\/(\d+)\/stop$/, async ([id]) => { await stopApp(appOr404(id)); return {}; }],
-  ["POST", /^\/api\/apps\/(\d+)\/rollback$/, async ([id], body) => ({ deployment: rollback(appOr404(id), Number(body.deployment)) })],
+  ["POST", /^\/api\/apps\/(\d+)\/rollback$/, async ([id], body, _, me) => ({ deployment: rollback(appOr404(id), Number(body.deployment), me.name) })],
   ["POST", /^\/api\/apps\/(\d+)\/delete$/, async ([id], body) => {
     const a = appOr404(id);
     if (body.confirm !== a.name) throw new UserError("Type the name of the app to delete it");
@@ -234,7 +263,7 @@ const routes = [
   }],
   ["GET", /^\/api\/apps\/(\d+)\/logs$/, async ([id]) => {
     const a = appOr404(id);
-    return { text: a.container ? await docker(["logs", "--tail", "500", "--timestamps", a.container], { merge: true, timeout: 15_000 }) : "" };
+    return { text: a.container ? await appLogs(a) : "" };
   }],
   ["GET", /^\/api\/deployments\/(\d+)$/, async ([id], _, url) => {
     const d = get("SELECT id, app_id, status, error, diagnosis, started, finished FROM deployment WHERE id = ?", Number(id));
@@ -266,11 +295,19 @@ async function webhook(req, res, id) {
   if ((gitlab ?? req.headers["x-github-event"]) !== (gitlab ? "Push Hook" : "push")) return skip("Only push events deploy");
   let p;
   try { p = JSON.parse(body); } catch { throw new HttpError(400, "Set the webhook content type to application/json"); }
-  if (app.type !== "git" || !app.auto_deploy) return skip("Automatic deployment is off");
+  if (app.type === "image" || !app.auto_deploy) return skip("Automatic deployment is off");
   if (p.ref !== `refs/heads/${app.branch}`) return skip("Another branch");
   if (p.deleted || /^0+$/.test(p.after ?? "")) return skip("Branch deleted");
   if (/\[(skip (deploy|ci|cd)|ci skip)\]/i.test((p.head_commit ?? p.commits?.at(-1))?.message ?? "")) return skip("Skipped by the commit message");
   send(res, 202, { deployment: enqueue(app.id, "Push") });
+}
+
+const ADMIN_ONLY = /^\/api\/(users|proxy|settings|channels)(\/|$)/, ADMIN_CHANGES = /^\/api\/(servers|shared|sources)(\/|$)/;
+function allow(me, method, route) {
+  if (me.role === "admin") return;
+  if (ADMIN_ONLY.test(route) || (method === "POST" && ADMIN_CHANGES.test(route))) throw new HttpError(403, "Only an admin may do this");
+  // Backups and command output can hold anything the app knows.
+  if (me.role === "viewer" && (method === "POST" || /^\/api\/(jobs|sources)\/|\/jobs$/.test(route))) throw new HttpError(403, "You may look, but not change anything");
 }
 
 async function handle(req, res) {
@@ -295,28 +332,30 @@ async function handle(req, res) {
     if (!body || typeof body !== "object") throw new HttpError(400, "Request is not valid");
   }
 
-  if (url.pathname === "/api/me") return send(res, 200, { signedIn: signedIn(req), setup: !setting("password") });
+  if (url.pathname === "/api/me") { const u = signedIn(req); return send(res, 200, { signedIn: !!u, setup: needsSetup(), user: u && { id: u.id, name: u.name, role: u.role } }); }
   if (req.method === "POST" && (url.pathname === "/api/setup" || url.pathname === "/api/login")) {
     const key = `login:${clientIp(req)}`;
     guard(key);
-    const password = String(body.password ?? "").slice(0, 1000);
+    let user;
     if (url.pathname === "/api/setup") {
-      if (setting("password")) throw new HttpError(409, "The panel is already set up");
+      if (!needsSetup()) throw new HttpError(409, "The panel is already set up");
       if (!process.env.SETUP_CODE || !same(body.code ?? "", process.env.SETUP_CODE)) { failed(key); throw new HttpError(401, "Setup code is not right"); }
-      if (password.length < 12) throw new UserError("Use a password of at least 12 characters");
-      setSetting("password", hashPassword(password));
-    } else if (!setting("password") || !checkPassword(password, setting("password"))) {
-      failed(key);
-      throw new HttpError(401, "Password is not right");
+      user = setUp(body.name, body.password);
+    } else {
+      user = signInAs(body.name, body.password)?.id;
+      if (!user) { failed(key); throw new HttpError(401, "Name or password is not right"); }
     }
     failures.delete(key);
-    return send(res, 200, {}, startSession(req));
+    return send(res, 200, {}, startSession(req, user));
   }
-  if (!signedIn(req)) throw new HttpError(401, "Sign in first");
+  const me = signedIn(req);
+  if (!me) throw new HttpError(401, "Sign in first");
   if (req.method === "POST" && url.pathname === "/api/logout") {
     run("DELETE FROM session WHERE id = ?", sessionId(req));
     return send(res, 200, {});
   }
+  if (req.method === "POST" && url.pathname === "/api/password") { changeOwnPassword(me, body, sessionId(req)); return send(res, 200, {}); }
+  allow(me, req.method, url.pathname);
   if (req.method === "GET" && url.pathname === "/api/events") return subscribe(res, () => signedIn(req));
   const file = req.method === "GET" && /^\/api\/jobs\/(\d+)\/file$/.exec(url.pathname);
   if (file) {
@@ -327,7 +366,7 @@ async function handle(req, res) {
   for (const [method, pattern, fn] of routes) {
     const m = method === req.method && pattern.exec(url.pathname);
     if (!m) continue;
-    const answer = await fn(m.slice(1), body, url);
+    const answer = await fn(m.slice(1), body, url, me);
     if (method === "POST") changed();
     return send(res, 200, answer);
   }
@@ -347,9 +386,8 @@ const server = http.createServer((req, res) => {
 
 if (process.argv[2] === "reset-password") {
   // docker exec deckhand-panel node src/server.js reset-password
-  run("DELETE FROM setting WHERE key = 'password'");
-  run("DELETE FROM session");
-  console.log("Password removed. Open the panel and use the setup code from .env to choose a new one.");
+  resetAdmins();
+  console.log("Password of the admins removed. Open the panel and use the setup code from .env to choose a new one.");
 } else {
   if (!process.env.SECRET_KEY) throw new Error("SECRET_KEY is not set");
   if (setting("key_check") && setting("key_check") !== sha256(`check:${process.env.SECRET_KEY}`)) {
@@ -366,6 +404,8 @@ if (process.argv[2] === "reset-password") {
     if (used > 0.9 && !full) notice({ kind: "bad", text: `The server's disk is ${Math.round(used * 100)}% full`, link: "#/" });
     full = used > (full ? 0.85 : 0.9);
   }, 600_000).unref();
+  pollServers();
+  setInterval(() => pollServers().catch((e) => console.error("Servers:", e.message)), 20_000).unref();
   setInterval(() => checkSources().catch((e) => console.error("Sources:", e.message)), 86400_000).unref();
   setInterval(() => prune().catch((e) => console.error("Prune:", e.message)), 86400_000).unref();
   for (const s of ["SIGTERM", "SIGINT"]) process.on(s, async () => { server.close(); await shutdown(); process.exit(0); });

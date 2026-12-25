@@ -63,6 +63,8 @@ const links = (domains) => domains.split(", ").filter(Boolean).map((d) => (d.sta
 
 // ---- live updates ----
 // The server says that something changed; the open page then updates the parts that show it. Forms are never touched.
+let me = { role: "viewer" };
+const admin = () => me.role === "admin", mayChange = () => me.role !== "viewer";
 let events, page = {}, updating = false, again = false;
 async function refresh() {
   if (updating) { again = true; return; }
@@ -84,7 +86,7 @@ function connect() {
     lost = true;
     document.getElementById("offline").hidden = false;
     // The browser retries by itself, except when the server refused: then the session may have ended.
-    if (events?.readyState === EventSource.CLOSED) { disconnect(); setTimeout(() => api("/me").then((me) => { if (me.signedIn) connect(); else show(); }, connect), 2000); }
+    if (events?.readyState === EventSource.CLOSED) { disconnect(); setTimeout(() => api("/me").then((x) => { if (x.signedIn) connect(); else show(); }, connect), 2000); }
   };
 }
 function disconnect() { events?.close(); events = null; }
@@ -107,20 +109,25 @@ class Page {
 async function show() {
   const p = page = new Page();
   try {
-    const me = events ? { signedIn: true } : await api("/me");
-    if (!me.signedIn) disconnect();
+    const now = await api("/me");
+    if (now.signedIn) me = now.user; else disconnect();
     const [, name, id, tab] = /^#\/(\w+)?(?:\/(\d+))?(?:\/(\w+))?/.exec(location.hash) ?? [];
-    const content = !me.signedIn ? await signIn(me.setup)
+    const content = !now.signedIn ? await signIn(now.setup)
       : name === "new" ? await newApp()
       : name === "integrations" ? await (tab === "storage" ? storagePage() : tab === "notifications" ? notifications(p) : integrations(p))
       : name === "source" ? await sourcePage(Number(id) || null)
+      : name === "servers" ? await serversPage(p)
+      : name === "proxy" ? await proxyPage(p, Number(id) || 0)
+      : name === "shared" ? await sharedPage()
+      : name === "users" ? await usersPage()
+      : name === "account" ? accountPage()
       : name === "errors" ? await errorsPage(p)
       : name === "app" ? await appPage(p, Number(id), tab ?? "deployments")
       : name === "deployment" ? await deploymentPage(p, Number(id))
       : await home(p);
     if (p !== page) return;
-    root.replaceChildren(me.signedIn ? layout(content) : content);
-    if (me.signedIn) { if (events) badge().catch(() => {}); else connect(); }
+    root.replaceChildren(now.signedIn ? layout(content) : content);
+    if (now.signedIn) { if (events) badge().catch(() => {}); else connect(); }
   } catch (e) {
     if (p === page) root.replaceChildren(layout([h("div", { class: "card notice" }, h("p", null, e.message), h("a", { href: "#/" }, "Back to apps"))]));
   }
@@ -132,16 +139,19 @@ const painter = (paint) => { let last; return (data) => { const now = JSON.strin
 
 function layout(content) {
   const [, name = "", tab = ""] = /^#\/(\w+)?(?:\/\d+)?(?:\/(\w+))?/.exec(location.hash) ?? [];
-  const here = name === "integrations" ? tab || "sources" : name === "source" ? "sources" : name === "errors" || name === "new" ? name : "apps";
+  const here = name === "integrations" ? tab || "sources" : name === "source" ? "sources" : ["errors", "new", "servers", "proxy", "shared", "users", "account"].includes(name) ? name : "apps";
   const item = (key, href, text, extra) => h("a", { href, "aria-current": here === key ? "page" : null, onclick: () => open(false) }, text, extra);
   const menu = h("button", { class: "menu", "aria-expanded": "false", "aria-controls": "side", onclick: () => open(!side.classList.contains("open")) }, "Menu");
   const open = (yes) => { side.classList.toggle("open", yes); menu.setAttribute("aria-expanded", yes); };
   const isDark = () => document.documentElement.dataset.theme === "dark";
   const look = h("button", { onclick: () => { const dark = !isDark(); theme(dark); try { localStorage.setItem("theme", dark ? "dark" : "light"); } catch { /* lasts until closed */ } look.textContent = dark ? "White theme" : "Dark theme"; } }, isDark() ? "White theme" : "Dark theme");
   const side = h("aside", { id: "side" }, h("div", { class: "top" }, h("a", { class: "brand", href: "#/" }, h("img", { src: "/icon.svg", alt: "" }), "Deckhand"), menu),
-    h("nav", { "aria-label": "Main" }, h("a", { class: "button primary", href: "#/new", "aria-current": here === "new" ? "page" : null }, "New app"),
+    h("nav", { "aria-label": "Main" }, mayChange() && h("a", { class: "button primary", href: "#/new", "aria-current": here === "new" ? "page" : null }, "New app"),
       item("apps", "#/", "Apps"), item("errors", "#/errors", "Errors", h("span", { id: "errors", class: "count", hidden: true })),
-      h("p", null, "Integrations"), item("sources", "#/integrations", "Sources"), item("storage", "#/integrations/storage", "Backup storage"), item("notifications", "#/integrations/notifications", "Notifications")),
+      mayChange() && item("shared", "#/shared", "Shared variables"),
+      h("p", null, "Infrastructure"), item("servers", "#/servers", "Servers"), admin() && item("proxy", "#/proxy", "Proxy"),
+      mayChange() && [h("p", null, "Integrations"), item("sources", "#/integrations", "Sources")], admin() && [item("storage", "#/integrations/storage", "Backup storage"), item("notifications", "#/integrations/notifications", "Notifications")],
+      h("p", null, "People"), admin() && item("users", "#/users", "Users"), item("account", "#/account", "My account", h("span", { class: "dim small" }, me.name))),
     h("div", { class: "foot" }, look, h("button", { onclick: act(async () => { await api("/logout", {}); disconnect(); show(); }) }, "Sign out")));
   return h("div", { class: "shell" }, side, h("main", null, content));
 }
@@ -156,6 +166,7 @@ async function signIn(setup) {
   }) },
   h("h1", null, setup ? "Set up Deckhand" : "Sign in"),
   setup && h("label", null, "Setup code", h("input", { name: "code", required: true, autocomplete: "off" }), h("small", null, "Shown at the end of install.sh, and kept in .env")),
+  h("label", null, "User name", h("input", { name: "name", required: true, value: "admin", autocomplete: "username", autocapitalize: "none" })),
   h("label", null, setup ? "Choose a password" : "Password", h("input", { name: "password", type: "password", required: true, minlength: setup ? 12 : null, autocomplete: setup ? "new-password" : "current-password" }), setup && h("small", null, "At least 12 characters")),
   h("button", { class: "primary" }, setup ? "Finish setup" : "Sign in")));
 }
@@ -168,7 +179,7 @@ async function home(p) {
     const found = apps.filter((a) => `${a.name} ${a.domains} ${from(a)}`.toLowerCase().includes(search.value.trim().toLowerCase()));
     search.hidden = !apps.length;
     box.replaceChildren(apps.length ? linkTable(["Name", "Address", "Source", "Status"], found.map((a) => [`#/app/${a.id}`, a.name, h("span", { class: "dim cut where" }, a.domains || "Private"), h("span", { class: "dim cut extra" }, from(a)), status(appStatus(a, a.runtime))]), "Nothing found.")
-      : h("div", { class: "card" }, h("h2", null, "No apps yet"), h("p", { class: "dim" }, "Deploy a Git repository, a Docker image or a database."), h("a", { class: "button primary", href: "#/new" }, "Add the first app")));
+      : h("div", { class: "card" }, h("h2", null, "No apps yet"), h("p", { class: "dim" }, "Deploy a Git repository, a Docker image or a database."), mayChange() && h("a", { class: "button primary", href: "#/new" }, "Add the first app")));
   };
   const drawApps = painter((x) => { apps = x; list(); });
   const paint = painter((o) => {
@@ -187,6 +198,7 @@ async function home(p) {
 const secret = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, "0")).join("");
 const presets = {
   git: ["Git repository", () => ({ type: "git", port: 3000, health_path: "/" })],
+  compose: ["Docker Compose (several containers)", () => ({ type: "compose", port: 3000, health_path: "/" })],
   image: ["Docker image", () => ({ type: "image", port: 80, health_path: "/" })],
   postgres: ["PostgreSQL", () => { const p = secret(); return { type: "image", name: "postgres", image: "postgres:18-alpine", port: 5432, mounts: "/var/lib/postgresql", env: `POSTGRES_USER=app\nPOSTGRES_DB=app\nPOSTGRES_PASSWORD=${p}`, hint: (n) => `postgres://app:${p}@${n}:5432/app` }; }],
   mariadb: ["MariaDB (MySQL)", () => { const p = secret(); return { type: "image", name: "mariadb", image: "mariadb:11", port: 3306, mounts: "/var/lib/mysql", env: `MARIADB_USER=app\nMARIADB_DATABASE=app\nMARIADB_PASSWORD=${p}\nMARIADB_RANDOM_ROOT_PASSWORD=1`, hint: (n) => `mysql://app:${p}@${n}:3306/app` }; }],
@@ -220,7 +232,7 @@ async function integrations(p) {
   p.change = fill;
   // Shows an expired token without waiting for the daily check.
   for (const s of sources) if (Date.now() - s.checked > 600_000) api(`/sources/${s.id}/check`, {}).catch(() => {});
-  return [h("div", { class: "row spread" }, h("h1", null, "Sources"), h("a", { class: "button primary", href: "#/source" }, "New source")), search, box];
+  return [h("div", { class: "row spread" }, h("h1", null, "Sources"), admin() && h("a", { class: "button primary", href: "#/source" }, "New source")), search, box];
 }
 
 const field = (name, title, help, props = {}) => h("label", null, title, h("input", { name, autocomplete: "off", ...props }), help && h("small", null, help));
@@ -344,13 +356,19 @@ function gitFields(a, sources, input) {
   return [h("label", { class: "wide" }, "Source", select, note, !sources.length && h("small", null, h("a", { href: "#/source" }, "Connect GitHub"), " to pick repositories from a list")), repo, branch, token, repoList, branchList];
 }
 
-function fields(a, isNew, sources = []) {
+function fields(a, isNew, sources = [], servers = []) {
   const input = (name, title, help, props = {}) => h("label", { class: props.wide ? "wide" : null }, title, h("input", { name, value: a[name] ?? "", ...props, wide: null }), help && h("small", null, help));
   const area = (name, title, help, rows) => h("label", { class: "wide" }, title, h("textarea", { name, rows, spellcheck: "false", value: a[name] ?? "" }), h("small", null, help));
   return [
     h("section", { class: "card" }, h("h2", null, "Source"), h("div", { class: "fields" },
       isNew && input("name", "Name", "Small letters, digits and dashes. Other apps reach it by this name. Cannot be changed later.", { required: true, autocomplete: "off" }),
-      a.type === "git" ? [
+      isNew && servers.length > 0 && h("label", null, "Server", h("select", { name: "server_id" }, h("option", { value: "" }, "This server"), servers.map((s) => h("option", { value: s.id }, `${s.name} (${s.host})`))), h("small", null, "Cannot be changed later. The domain must point to the chosen server.")),
+      a.type === "compose" ? [
+        gitFields(a, sources, input),
+        input("base_dir", "Folder", "Only when the Compose file is not at the top of the repository"),
+        input("compose_file", "Compose file", "Empty: compose.yaml or docker-compose.yml"),
+        input("service", "Service with the domain", "Empty: found by its port. Only this service is reachable from outside."),
+      ] : a.type === "git" ? [
         gitFields(a, sources, input),
         input("base_dir", "Folder", "Only when the app is not at the top of the repository"),
         input("dockerfile", "Dockerfile", "Leave empty to detect: Dockerfile, Node.js, React/Vite, Python, Go, PHP or static site"),
@@ -364,29 +382,38 @@ function fields(a, isNew, sources = []) {
       input("health_path", "Health check path", "Must answer with a status below 400. Empty: only checks that the port is open."),
       input("health_seconds", "Start-up time (seconds)", "A new version that is not healthy by then is not used", { type: "number", min: 2, max: 1800, value: a.health_seconds ?? 90 }),
       input("memory_mb", "Memory limit (MB)", "0 means no limit", { type: "number", min: 0, value: a.memory_mb ?? 0 }))),
-    h("section", { class: "card" }, h("h2", null, isNew ? "Data and variables" : "Data"), h("div", { class: "fields" },
-      area("mounts", "Persistent folders", "Full paths inside the app, one per line, like /app/data. They survive deployments. The old version is stopped before the new one starts, so there is a short pause.", 2),
+    !isNew && h("section", { class: "card" }, h("h2", null, "Proxy"), h("div", { class: "fields" },
+      h("label", { class: "check wide" }, h("input", { type: "checkbox", name: "redirect", checked: !!a.redirect }), "Send visitors of the other domains to the first one (for example www)"),
+      input("auth_user", "Password protection: user name", "Empty: everyone may visit", { autocomplete: "off" }),
+      h("label", null, "Password protection: password", h("input", { name: "auth_password", type: "password", autocomplete: "new-password" }), h("small", null, a.auth_user ? "Leave empty to keep the saved one" : "Asked by the browser before the app opens")),
+      input("body_mb", "Largest upload (MB)", "0 means no limit", { type: "number", min: 0, value: a.body_mb ?? 0 }),
+      admin() && area("caddy_extra", "Own proxy rules", "Lines of a Caddyfile for these domains, for example: header X-Frame-Options DENY. Checked before they are used.", 3))),
+    (isNew || a.type !== "compose") && h("section", { class: "card" }, h("h2", null, isNew ? "Data and variables" : "Data"), h("div", { class: "fields" },
+      a.type === "compose" ? h("p", { class: "wide dim" }, "Data is kept in the volumes of the Compose file.") : area("mounts", "Persistent folders", "Full paths inside the app, one per line, like /app/data. They survive deployments. The old version is stopped before the new one starts, so there is a short pause.", 2),
       isNew && area("env", "Environment variables", "NAME=value, one per line. Stored encrypted. Used for the build and while running.", 8))),
   ];
 }
-const formData = (form) => ({ ...Object.fromEntries(new FormData(form)), auto_deploy: form.elements.auto_deploy?.checked, clear_token: form.elements.clear_token?.checked });
+const formData = (form) => ({ ...Object.fromEntries(new FormData(form)), auto_deploy: form.elements.auto_deploy?.checked, redirect: form.elements.redirect?.checked, clear_token: form.elements.clear_token?.checked });
 
+const isRepo = (type) => type === "git" || type === "compose";
 async function newApp() {
-  const body = h("div"), [{ sources }, { appsDomain }] = await Promise.all([api("/sources"), api("/overview")]), given = prefill;
+  const body = h("div"), [{ sources }, { appsDomain }, { servers }] = await Promise.all([api("/sources"), api("/overview"), api("/servers")]), given = prefill;
   prefill = null;
   const pick = (key) => {
-    const a = { ...(key === "git" ? { source_id: sources[0]?.id } : {}), ...presets[key][1](), ...(key === "git" ? given : {}) };
+    const a = { ...(isRepo(key) ? { source_id: sources[0]?.id } : {}), ...presets[key][1](), ...(isRepo(key) ? given : {}) };
     const uri = a.hint && h("code", { class: "mono" }, a.hint(a.name));
     const form = h("form", { onsubmit: act(async (e) => {
       const r = await api("/apps", { ...formData(e.target), type: a.type, deploy: true });
       go(`#/deployment/${r.deployment}`);
-    }) }, fields(a, true, sources), uri && h("section", { class: "card" }, h("h2", null, "Connection address"), h("p", { class: "dim small" }, "For your other apps on this server. It is not reachable from the internet."), uri),
+    }) }, fields(a, true, sources, servers), uri && h("section", { class: "card" }, h("h2", null, "Connection address"), h("p", { class: "dim small" }, "For your other apps on this server. It is not reachable from the internet."), uri),
     h("div", null, h("button", { class: "primary" }, "Create and deploy")));
     // A ready address that follows the name, until it is changed by hand.
     const { name, domains, repo } = form.elements;
-    if (key === "git" && appsDomain) {
+    if (isRepo(key) && appsDomain) {
       let own = false;
-      const suggest = () => { if (!own) domains.value = name.value ? appsDomain.replace(/^(http:\/\/)?/, (s) => `${s}${name.value.trim().toLowerCase()}.`) : ""; };
+      const suggest = () => { if (!own && !form.elements.server_id?.value) domains.value = name.value ? appsDomain.replace(/^(http:\/\/)?/, (s) => `${s}${name.value.trim().toLowerCase()}.`) : ""; };
+      // The ready address points to this server.
+      form.elements.server_id?.addEventListener("change", (e) => { if (!own) { if (e.target.value) domains.value = ""; else suggest(); } });
       domains.addEventListener("input", () => { own = !!domains.value; });
       name.addEventListener("input", suggest);
       repo.addEventListener("change", () => { if (!name.value) name.value = appName(repo.value.replace(/\/+$|\.git$/g, "")); suggest(); });
@@ -406,16 +433,16 @@ async function appPage(p, id, tab) {
     const r = await api(`/apps/${id}/${path}`, body);
     if (r.deployment) go(`#/deployment/${r.deployment}`); else toast(message);
   });
-  const tabs = { deployments: "Deployments", logs: "Logs", env: "Variables", backups: "Backups", tasks: "Commands", settings: "Settings", ...(a.type === "git" ? { webhook: "Auto deploy" } : {}) };
+  const tabs = { deployments: "Deployments", logs: "Logs", ...(mayChange() ? { env: "Variables", ...(a.type === "compose" ? {} : { backups: "Backups" }), tasks: "Commands", settings: "Settings", ...(isRepo(a.type) ? { webhook: "Auto deploy" } : {}) } : {}) };
   const panes = { deployments, logs, env: variables, backups, tasks, settings, webhook };
   const head = h("div", { class: "head" });
   const paint = painter(({ a, runtime }) => head.replaceChildren(
     h("div", { class: "row spread" }, h("div", null, h("h1", null, a.name), h("div", { class: "row small" }, status(appStatus(a, runtime)), links(a.domains).map((u) => h("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, u.replace("https://", ""))))),
-      h("div", { class: "row" }, h("button", { class: "primary", onclick: post("deploy") }, "Deploy"),
+      mayChange() && h("div", { class: "row" }, h("button", { class: "primary", onclick: post("deploy") }, "Deploy"),
         a.container && h("button", { onclick: post("restart"), title: "Same version, with the current settings and variables" }, a.stopped ? "Start" : "Restart"),
         a.container && !a.stopped && h("button", { onclick: post("stop", "Stopped") }, "Stop"))),
-    ...(a.pending && !a.busy ? [h("div", { class: "card row spread pending" }, h("span", null, h("b", null, "Changes are not in use yet. "), "Restart applies them to the running app. Deploy if the build needs them too."), h("button", { onclick: post("restart") }, "Restart now"))] : [])));
-  const pane = await (panes[tab] ?? deployments)(a, p);
+    ...(a.pending && !a.busy && mayChange() ? [h("div", { class: "card row spread pending" }, h("span", null, h("b", null, "Changes are not in use yet. "), "Restart applies them to the running app. Deploy if the build needs them too."), h("button", { onclick: post("restart") }, "Restart now"))] : [])));
+  const pane = await ((tabs[tab] && panes[tab]) || deployments)(a, p);
   const update = async (o) => { paint({ a: { name: a.name, domains: a.domains, busy: a.busy, container: a.container, stopped: a.stopped, pending: a.pending, last: a.last && { status: a.last.status } }, runtime: o.apps.find((x) => x.id === id)?.runtime }); };
   await update(await api("/overview"));
   p.change = async () => {
@@ -433,7 +460,7 @@ function failure(d, app, retry = true) {
   return [
     h("p", { class: "why" }, h("b", { class: "bad" }, x.title)), x.advice && h("p", null, x.advice),
     x.lines && h("pre", { class: "excerpt", tabindex: "0", "aria-label": "Lines from the log" }, x.lines),
-    h("div", { class: "row" },
+    mayChange() && h("div", { class: "row" },
       x.page === "env" && h("button", { class: "primary", onclick: () => { addName = x.variable; go(`#/app/${app}/env`); } }, x.variable ? `Add ${x.variable}` : "Open variables"),
       x.page === "settings" && h("a", { class: "button primary", href: `#/app/${app}/settings` }, "Open settings"),
       retry && h("button", { onclick: act(async () => { const r = await api(`/apps/${app}/deploy`, {}); go(`#/deployment/${r.deployment}`); }) }, "Deploy again")),
@@ -456,8 +483,64 @@ async function errorsPage(p) {
   return [h("h1", null, "Deployment errors"), box];
 }
 
+// ---- servers, proxy, people ----
+async function serversPage(p) {
+  const box = h("div"), first = await api("/servers");
+  const paint = painter((servers) => box.replaceChildren(h("section", { class: "card scroll" }, h("table", null, h("tbody", null,
+    h("tr", null, h("td", null, h("b", null, "This server")), h("td", { class: "dim" }, "The panel runs here"), h("td", null, status(["ok", "Connected"])), h("td", { class: "end" }, admin() && h("a", { class: "button small", href: "#/proxy" }, "Proxy"))),
+    servers.map((s) => h("tr", null, h("td", null, h("b", null, s.name), h("div", { class: "dim small" }, `${s.apps} ${s.apps === 1 ? "app" : "apps"}`)), h("td", { class: "mono" }, `${s.user}@${s.host}${s.port === 22 ? "" : `:${s.port}`}`), h("td", null, status(s.error ? ["bad", s.error] : ["ok", "Connected"])),
+      h("td", { class: "end" }, admin() && h("div", { class: "row end" }, h("a", { class: "button small", href: `#/proxy/${s.id}` }, "Proxy"), h("button", { class: "small", onclick: act(async () => { try { await api(`/servers/${s.id}/check`, {}); toast("Works"); } finally { fill(); } }) }, "Check"),
+        h("button", { class: "small danger", onclick: act(async () => { const gone = s.error && s.apps > 0; if (!confirm(gone ? `${s.name} cannot be reached. Forget it together with its ${s.apps} app(s)? Containers and data that still exist there are not touched.` : `Remove ${s.name}? Its proxy is stopped too.`)) return; await api(`/servers/${s.id}/delete`, { force: gone }); fill(); }) }, "Remove"))))))))));
+  const fill = async () => paint((await api("/servers")).servers);
+  paint(first.servers); p.change = fill;
+  return [h("h1", null, "Servers"), box, admin() && h("form", { class: "card", onsubmit: act(async (e) => { await api("/servers", Object.fromEntries(new FormData(e.target))); toast("Connected. Choose it when you create an app."); show(); }) },
+    h("h2", null, "Add a server"), h("p", { class: "dim" }, "A Linux server with Docker 24 or newer, and ports 80 and 443 free. Deckhand connects through SSH and starts its proxy there."),
+    h("div", null, h("b", null, "1. Allow this key on that server"), h("p", { class: "dim small" }, "Run this there, as the user you enter below:"), h("div", { class: "row" }, h("code", { class: "mono key" }, `mkdir -p ~/.ssh && echo '${first.key}' >> ~/.ssh/authorized_keys`), h("button", { type: "button", onclick: act(async () => { await navigator.clipboard.writeText(`mkdir -p ~/.ssh && echo '${first.key}' >> ~/.ssh/authorized_keys`); toast("Copied"); }) }, "Copy"))),
+    h("b", null, "2. Connect"), h("div", { class: "fields" }, field("name", "Name", null, { required: true, maxlength: 60 }), field("host", "IP address or host name", null, { required: true, placeholder: "203.0.113.10" }), field("user", "SSH user", "root, or a user in the docker group", { value: "root", required: true }), field("port", "SSH port", null, { type: "number", min: 1, max: 65535, value: 22 })),
+    h("div", null, h("button", { class: "primary" }, "Connect")))];
+}
+
+async function proxyPage(p, id) {
+  const { servers } = await api("/servers"), state = h("div"), logs = h("pre", { tabindex: "0", "aria-label": "Proxy log" }), config = h("pre", { tabindex: "0", "aria-label": "Proxy configuration" });
+  const paint = painter((x) => { state.replaceChildren(h("div", { class: "row" }, status(x.running ? ["ok", "Running"] : ["bad", "Not running"]), h("span", { class: "dim small" }, `Caddy ${x.version}${x.since ? ` · started ${ago(x.since)}` : ""}`))); logs.textContent = x.logs || "Nothing printed yet."; config.textContent = x.config; });
+  const fill = async () => paint(await api(`/proxy/${id}`));
+  await fill(); p.every(5000, fill);
+  requestAnimationFrame(() => { logs.scrollTop = logs.scrollHeight; });
+  return [h("h1", null, "Proxy"), h("p", { class: "dim" }, "Brings visitors from a domain to its app and gets the HTTPS certificates. Domains, redirects and password protection are in the settings of each app."),
+    servers.length > 0 && h("label", null, "Server", h("select", { onchange: (e) => go(`#/proxy/${e.target.value}`) }, h("option", { value: 0 }, "This server"), servers.map((s) => h("option", { value: s.id, selected: s.id === id }, s.name)))),
+    h("section", { class: "card row spread" }, state, h("div", { class: "row" }, h("button", { onclick: act(async () => { await api(`/proxy/${id}/reload`, {}); toast("Configuration loaded again"); fill(); }) }, "Reload"),
+      h("button", { class: "danger", onclick: act(async () => { if (!confirm("Restart the proxy? All sites on this server are unreachable for a moment.")) return; await api(`/proxy/${id}/restart`, {}).catch((e) => { if (id) throw e; }); toast("Restarted"); setTimeout(fill, 2000); }) }, "Restart"))),
+    h("section", { class: "stack" }, h("h2", null, "Log"), logs), h("section", { class: "stack" }, h("h2", null, "Configuration in use"), config)];
+}
+
+async function sharedPage() {
+  const { items } = await api("/shared"), list = h("div", { class: "vars" });
+  if (!admin()) return [h("h1", null, "Shared variables"), h("section", { class: "card" }, h("p", { class: "dim" }, "Only an admin sees and changes the values. Use them in an app's variables like this:"), items.length ? items.map((i) => h("p", { class: "mono" }, `{{shared.${i.name}}}`)) : "None yet.")];
+  const add = (i = {}) => { const value = h("textarea", { rows: 1, spellcheck: "false", "aria-label": "Value", class: i.name ? "masked" : "", value: i.value ?? "" });
+    const r = h("div", { class: "var" }, h("input", { value: i.name ?? "", placeholder: "NAME", spellcheck: "false", autocomplete: "off", "aria-label": "Name" }), value, h("button", { type: "button", onclick: (e) => { e.target.textContent = value.classList.toggle("masked") ? "Show" : "Hide"; } }, i.name ? "Show" : "Hide"), h("button", { type: "button", class: "danger", onclick: () => r.remove() }, "Remove")); list.append(r); };
+  items.forEach(add); if (!items.length) add();
+  return [h("h1", null, "Shared variables"), h("form", { class: "card", onsubmit: act(async () => { await api("/shared", { items: [...list.children].map((r) => ({ name: r.querySelector("input").value.trim(), value: r.querySelector("textarea").value })).filter((i) => i.name || i.value) }); toast("Saved. Restart the apps that use a changed value."); }) },
+    h("p", { class: "dim small" }, "Written once, used by many apps. In an app's variables write ", h("code", { class: "mono" }, "{{shared.NAME}}"), ", also inside a longer value. Stored encrypted."), list, h("div", { class: "row" }, h("button", { type: "button", onclick: () => add() }, "Add variable"), h("span", { class: "grow" }), h("button", { class: "primary" }, "Save")))];
+}
+
+const roles = { admin: "Admin: everything", member: "Member: creates and manages apps", viewer: "Viewer: only looks, no secrets" };
+async function usersPage() {
+  const { users } = await api("/users"), pick = (value, props) => { const s = h("select", props, Object.entries(roles).map(([k, t]) => h("option", { value: k }, t))); s.value = value; return s; };
+  return [h("h1", null, "Users"), h("section", { class: "card scroll" }, h("table", null, h("tbody", null, users.map((u) => h("tr", null, h("td", null, h("b", null, u.name), h("div", { class: "dim small" }, u.id === me.id ? "You" : u.seen ? `Last sign-in ${ago(u.seen)}` : "Never signed in")),
+    h("td", null, pick(u.role, { "aria-label": `Role of ${u.name}`, disabled: u.id === me.id, onchange: (e) => { api(`/users/${u.id}`, { role: e.target.value }).then(() => toast("Changed. This user has to sign in again."), (err) => { toast(err.message, true); show(); }); } })),
+    h("td", { class: "end" }, u.id !== me.id && h("div", { class: "row end" }, h("button", { class: "small", onclick: act(async () => { const password = secret().slice(0, 20); if (!confirm(`Set a new password for ${u.name}?`)) return; await api(`/users/${u.id}`, { password }); prompt(`New password for ${u.name}. Copy it now, it is not shown again:`, password); }) }, "New password"),
+      h("button", { class: "small danger", onclick: act(async () => { if (!confirm(`Remove ${u.name}?`)) return; await api(`/users/${u.id}/delete`, {}); show(); }) }, "Remove")))))))),
+  h("form", { class: "card", onsubmit: act(async (e) => { await api("/users", Object.fromEntries(new FormData(e.target))); toast("Added"); show(); }) }, h("h2", null, "Add a user"),
+    h("div", { class: "fields" }, field("name", "User name", "Small letters, or an e-mail address", { required: true }), h("label", null, "Role", pick("member", { name: "role" })), field("password", "Password", "At least 12 characters. Pass it on yourself; the user can change it under My account.", { required: true, minlength: 12, value: secret().slice(0, 20) })),
+    h("p", { class: "dim small" }, "Members can read the variables of all apps and run commands in them. Add only people you trust."), h("div", null, h("button", { class: "primary" }, "Add user")))];
+}
+const accountPage = () => [h("h1", null, "My account"), h("form", { class: "card", onsubmit: act(async (e) => { await api("/password", Object.fromEntries(new FormData(e.target))); e.target.reset(); toast("Password changed. Other devices were signed out."); }) },
+  h("p", null, h("b", null, me.name), h("span", { class: "dim" }, ` · ${roles[me.role]}`)), h("div", { class: "fields" }, field("old", "Present password", null, { type: "password", required: true, autocomplete: "current-password" }), field("password", "New password", "At least 12 characters", { type: "password", required: true, minlength: 12, autocomplete: "new-password" })), h("div", null, h("button", { class: "primary" }, "Change password")))];
+
 let addName = null;
-function variables(a) {
+const scopes = { "": "Build and run", run: "Only running", build: "Only build" };
+async function variables(a) {
+  const sharedNames = (await api("/shared")).items.map((i) => i.name);
   const list = h("div", { class: "vars" }), missing = h("div"), file = h("textarea", { rows: 8, spellcheck: "false", "aria-label": "Contents of a .env file", placeholder: "NAME=value" });
   const nameOf = (r) => r.querySelector("input").value.trim();
   const rows = () => [...list.children];
@@ -468,7 +551,8 @@ function variables(a) {
     const r = h("div", { class: "var" },
       h("input", { value: i.name ?? "", placeholder: "NAME", spellcheck: "false", autocomplete: "off", "aria-label": "Name", oninput: () => hints(),
         onpaste: (e) => { const t = e.clipboardData.getData("text"); if (/\n|=/.test(t)) { e.preventDefault(); if (!nameOf(r)) r.remove(); act(() => merge(t))(e); } } }),
-      value, eye, h("button", { type: "button", class: "danger", onclick: () => { r.remove(); hints(); } }, "Remove"));
+      value, h("select", { "aria-label": "Used for" }, Object.entries(scopes).map(([k, t]) => h("option", { value: k }, t))), eye, h("button", { type: "button", class: "danger", onclick: () => { r.remove(); hints(); } }, "Remove"));
+    r.querySelector("select").value = i.scope ?? "";
     return r;
   };
   const comments = new Map(); // row -> comment lines in front of it
@@ -499,7 +583,7 @@ function variables(a) {
   }
   after = pendingComments;
   const save = async () => {
-    const items = [...rows().filter((r) => nameOf(r) || r.querySelector("textarea").value).flatMap((r) => [...(comments.get(r) ?? []), { name: nameOf(r), value: r.querySelector("textarea").value }]), ...after];
+    const items = [...rows().filter((r) => nameOf(r) || r.querySelector("textarea").value).flatMap((r) => [...(comments.get(r) ?? []), { name: nameOf(r), value: r.querySelector("textarea").value, scope: r.querySelector("select").value }]), ...after];
     await api(`/apps/${a.id}/env`, { items });
   };
   const el = h("div", { class: "stack" }, missing,
@@ -507,8 +591,8 @@ function variables(a) {
       const restart = e.submitter?.value === "restart";
       await save();
       if (restart) { const r = await api(`/apps/${a.id}/restart`, {}); go(`#/deployment/${r.deployment}`); } else toast("Saved");
-    }) }, h("p", { class: "dim small" }, "Stored encrypted. Given to the build and to the running app. PORT is set by the panel."), list,
-    h("div", { class: "row" }, h("button", { type: "button", onclick: () => add("") }, "Add variable"), h("span", { class: "grow" }), h("button", { class: "primary" }, "Save"), a.container && !a.stopped && h("button", { value: "restart" }, "Save and restart"))),
+    }) }, h("p", { class: "dim small" }, "Stored encrypted. PORT is set by the panel.", sharedNames.length > 0 && [" Shared variables are filled in where a value contains them: ", sharedNames.map((n) => [h("code", { class: "mono" }, `{{shared.${n}}}`), " "])]), list,
+    h("div", { class: "row" }, h("button", { type: "button", onclick: () => add("") }, "Add variable"), h("button", { type: "button", title: "Adds a variable with a new random value", onclick: () => { add("", secret()); } }, "Add random secret"), h("span", { class: "grow" }), h("button", { class: "primary" }, "Save"), a.container && !a.stopped && h("button", { value: "restart" }, "Save and restart"))),
     h("details", { class: "card" }, h("summary", null, "Import a .env file"), h("div", { class: "stack" }, h("p", { class: "dim small" }, "Paste its contents. Variables with the same name are replaced, the others stay."), file,
       h("div", null, h("button", { onclick: act(async () => { await merge(file.value); file.value = ""; }) }, "Read variables")))));
   hints();
@@ -527,11 +611,11 @@ function deployments(a) {
     el.replaceChildren(...(finished?.status === "failed" ? [h("section", { class: "card notice" }, h("h2", null, "The last deployment failed"), failure(finished, a.id))] : []),
       h("section", { class: "card scroll" }, h("table", null, h("thead", null, h("tr", null, ["Status", "Version", "When", ""].map((t) => h("th", null, t)))),
         h("tbody", null, list.map((d) => h("tr", null, h("td", null, status(label[d.status])),
-          h("td", null, d.commit_sha && [h("span", { class: "mono" }, d.commit_sha.slice(0, 7)), " ", d.commit_message, h("br")], h("span", { class: "dim small" }, d.reason, (d.diagnosis?.title ?? d.error) && `: ${d.diagnosis?.title ?? d.error}`)),
+          h("td", null, d.commit_sha && [h("span", { class: "mono" }, d.commit_sha.slice(0, 7)), " ", d.commit_message, h("br")], h("span", { class: "dim small" }, d.reason, d.by && ` by ${d.by}`, (d.diagnosis?.title ?? d.error) && `: ${d.diagnosis?.title ?? d.error}`)),
           h("td", { class: "dim" }, ago(d.created), d.finished && d.started && h("div", { class: "small" }, took(d))),
           h("td", null, h("div", { class: "row" }, h("a", { class: "button small", href: `#/deployment/${d.id}` }, "Log"),
-            d.can_rollback && d.id !== newest ? h("button", { class: "small", onclick: act(async () => { const r = await api(`/apps/${a.id}/rollback`, { deployment: d.id }); go(`#/deployment/${r.deployment}`); }) }, "Roll back to this") : null))))))),
-      ...(a.type === "git" ? [h("div", null, h("button", { class: "small", onclick: act(async () => { const r = await api(`/apps/${a.id}/deploy`, { fresh: true }); go(`#/deployment/${r.deployment}`); }) }, "Rebuild from scratch"), h("span", { class: "dim small" }, " Ignores everything kept from earlier builds. Slower."))] : []));
+            d.can_rollback && d.id !== newest && mayChange() ? h("button", { class: "small", onclick: act(async () => { const r = await api(`/apps/${a.id}/rollback`, { deployment: d.id }); go(`#/deployment/${r.deployment}`); }) }, "Roll back to this") : null))))))),
+      ...(isRepo(a.type) && mayChange() ? [h("div", null, h("button", { class: "small", onclick: act(async () => { const r = await api(`/apps/${a.id}/deploy`, { fresh: true }); go(`#/deployment/${r.deployment}`); }) }, "Rebuild from scratch"), h("span", { class: "dim small" }, " Ignores everything kept from earlier builds. Slower."))] : []));
   });
   paint(a.deployments);
   el.update = (n) => paint(n.deployments);
@@ -611,14 +695,14 @@ async function settings(a) {
   return h("div", { class: "stack" },
     h("form", { onsubmit: act(async (e) => { await api(`/apps/${a.id}`, formData(e.target)); toast("Saved"); show(); }) },
       fields(a, false, sources),
-      a.type === "git" && h("section", { class: "card row" }, h("label", { class: "check" }, h("input", { type: "checkbox", name: "auto_deploy", checked: !!a.auto_deploy }), "Deploy when a push is reported"),
+      isRepo(a.type) && h("section", { class: "card row" }, h("label", { class: "check" }, h("input", { type: "checkbox", name: "auto_deploy", checked: !!a.auto_deploy }), "Deploy when a push is reported"),
         a.has_token && h("label", { class: "check" }, h("input", { type: "checkbox", name: "clear_token" }), "Remove the saved access token")),
       h("div", null, h("button", { class: "primary" }, "Save"))),
     h("section", { class: "card" }, h("h2", null, "Delete this app"), h("form", { onsubmit: act(async (e) => {
       await api(`/apps/${a.id}/delete`, { confirm: e.target.elements.confirm.value, with_data: !!e.target.elements.with_data?.checked });
       toast(`${a.name} deleted`); go("#/");
     }) }, h("label", null, `Type ${a.name} to confirm`, h("input", { name: "confirm", required: true, autocomplete: "off" })),
-    a.mounts && h("label", { class: "check" }, h("input", { type: "checkbox", name: "with_data" }), "Also delete its persistent data and the backups on this server. This cannot be undone."),
+    (a.mounts || a.type === "compose") && h("label", { class: "check" }, h("input", { type: "checkbox", name: "with_data" }), "Also delete its persistent data and the backups on this server. This cannot be undone."),
     h("div", null, h("button", { class: "danger" }, "Delete app")))),
   );
 }

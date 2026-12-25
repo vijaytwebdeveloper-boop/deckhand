@@ -115,10 +115,10 @@ export function cleanApp(input) {
   const app = { name: s("name").toLowerCase(), type: s("type") };
   if (!/^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$/.test(app.name)) fail("Name: use 1 to 40 small letters, digits and dashes, starting with a letter");
   if (app.name.startsWith("deckhand") || app.name === "localhost") fail("This name is reserved");
-  if (!["git", "image"].includes(app.type)) fail("Choose a Git repository or a Docker image");
+  if (!["git", "image", "compose"].includes(app.type)) fail("Choose a Git repository, Docker Compose or a Docker image");
 
-  Object.assign(app, { repo: "", branch: "", base_dir: "", dockerfile: "", image: "", build_command: "", start_command: "", publish_dir: "" });
-  if (app.type === "git") {
+  Object.assign(app, { repo: "", branch: "", base_dir: "", dockerfile: "", image: "", build_command: "", start_command: "", publish_dir: "", compose_file: "", service: "" });
+  if (app.type !== "image") {
     let url;
     try { url = new URL(s("repo")); } catch { fail("Repository: enter its https:// address"); }
     if (url.protocol !== "https:") fail("Repository: only https:// addresses are supported");
@@ -129,6 +129,9 @@ export function cleanApp(input) {
     if (!/^[\w][\w./-]{0,199}$/.test(app.branch) || app.branch.includes("..")) fail("Branch name is not valid");
     app.base_dir = relPath(input.base_dir, "Folder");
     app.dockerfile = relPath(input.dockerfile, "Dockerfile");
+    app.compose_file = relPath(input.compose_file, "Compose file");
+    app.service = s("service");
+    if (app.service && !/^[a-zA-Z0-9][\w.-]{0,62}$/.test(app.service)) fail("Service name is not valid");
     app.publish_dir = relPath(input.publish_dir, "Output folder");
     for (const [k, label] of [["build_command", "Build command"], ["start_command", "Start command"]]) {
       app[k] = s(k);
@@ -150,12 +153,17 @@ export function cleanApp(input) {
   app.memory_mb = Number(s("memory_mb") || 0);
   if (!Number.isInteger(app.memory_mb) || app.memory_mb < 0 || (app.memory_mb && app.memory_mb < 16)) fail("Memory limit must be 0 (none) or at least 16 MB");
 
+  app.redirect = input.redirect ? 1 : 0;
+  app.body_mb = Number(s("body_mb") || 0);
+  if (!Number.isInteger(app.body_mb) || app.body_mb < 0 || app.body_mb > 100_000) fail("Largest upload must be 0 (no limit) to 100000 MB");
+
   const mounts = [];
   for (const m of s("mounts").split(/[\n,]+/).map((x) => x.trim().replace(/\/+$/, "")).filter(Boolean)) {
     if (!/^(\/[\w.-]+)+$/.test(m) || /\/\.\.?(\/|$)/.test(m)) fail(`Persistent folder "${m}" must be a full path like /app/data`);
     if (/^\/(proc|sys|dev|etc|bin|sbin|lib|usr|app)$/.test(m)) fail(`Persistent folder "${m}" would hide the app's own files; use a folder inside it`);
     if (!mounts.includes(m)) mounts.push(m);
   }
+  if (mounts.length && app.type === "compose") fail("Persistent folders of a Compose app are the volumes in its file");
   app.mounts = mounts.join("\n");
   return app;
 }

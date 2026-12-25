@@ -1,5 +1,7 @@
 FROM node:24-alpine
-RUN apk add --no-cache docker-cli docker-cli-buildx git
+RUN apk add --no-cache docker-cli docker-cli-buildx docker-cli-compose git openssh-client
+# Other servers are reached with the panel's own key. One connection is kept open and shared.
+RUN mkdir -p -m 700 /root/.ssh && printf 'Host *\n  IdentityFile /data/ssh/id_ed25519\n  IdentitiesOnly yes\n  UserKnownHostsFile /data/ssh/known_hosts\n  StrictHostKeyChecking accept-new\n  BatchMode yes\n  ConnectTimeout 10\n  ServerAliveInterval 15\n  ControlMaster auto\n  ControlPath /tmp/ssh-%%C\n  ControlPersist 300\n' > /root/.ssh/config
 WORKDIR /srv
 COPY . .
 ENV NODE_ENV=production DATA_DIR=/data

@@ -9,10 +9,10 @@ import { docker, dockerPipe } from "./exec.js";
 import { changed, notice } from "./live.js";
 import { locked, withApp } from "./lock.js";
 import * as s3 from "./s3.js";
+import { HELPER } from "./stack.js";
+import { onServer } from "./where.js";
 import { UserError, seal, splitMounts, unseal } from "./util.js";
 
-// The proxy's image is on every server already and has tar.
-const HELPER = "caddy:2-alpine";
 const PG = 'export PGUSER="${POSTGRES_USER:-postgres}"; export PGDATABASE="${POSTGRES_DB:-$PGUSER}"; ';
 const MY = 'export MYSQL_PWD="${MARIADB_PASSWORD:-${MYSQL_PASSWORD:-${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}}}"; u="${MARIADB_USER:-${MYSQL_USER:-root}}"; d="${MARIADB_DATABASE:-$MYSQL_DATABASE}"; ';
 
@@ -47,7 +47,7 @@ const fresh = (app) => get("SELECT * FROM app WHERE id = ?", app.id) ?? (() => {
 export function backup(app, schedule = null) {
   if (!backupKind(app)) throw new UserError("This app has no persistent folders, so there is nothing to back up");
   const id = started(app, "backup", { schedule_id: schedule?.id ?? null });
-  const done = withApp(app.id, () => copy(fresh(app), id)).then(async (file) => {
+  const done = onServer(app.server_id, () => withApp(app.id, () => copy(fresh(app), id))).then(async (file) => {
     if (schedule) await thin(schedule);
     notice({ kind: "ok", text: `Backup of ${app.name} finished`, link: `#/app/${app.id}/backups` });
     return file;
@@ -122,7 +122,7 @@ export function restore(app, r) {
   if (locked(app.id)) throw new UserError("Another backup or deployment is running");
   running(app);
   const id = started(app, "restore", { file: r.file });
-  withApp(app.id, async () => {
+  onServer(app.server_id, () => withApp(app.id, async () => {
     const file = await backupFile(r);
     // Damaged archives are found before anything is touched.
     if (/gz$/.test(file)) await pipeline(fs.createReadStream(file), zlib.createGunzip(), async (parts) => { for await (const _ of parts); });
@@ -135,7 +135,7 @@ export function restore(app, r) {
         await dockerPipe(["run", "--rm", "--interactive", "--network", "none", "--volumes-from", now.container, "--entrypoint", "sh", HELPER, "-c", 'for m in "$@"; do find "$m" -mindepth 1 -delete || exit 1; done; exec tar -xzf - -C /', "restore", ...mounts], { input: file });
       } finally { await docker(["start", now.container]); }
     } else await dockerPipe(["exec", "--interactive", running(now), "sh", "-c", kind.restore], { input: file, gunzip: kind.gzip });
-  }).then(() => { finish(id, { status: "done" }); notice({ kind: "ok", text: `${app.name} was restored from ${r.file}`, link: `#/app/${app.id}/backups` }); },
+  })).then(() => { finish(id, { status: "done" }); notice({ kind: "ok", text: `${app.name} was restored from ${r.file}`, link: `#/app/${app.id}/backups` }); },
     (e) => { finish(id, { status: "failed", output: e.message.slice(0, 2000) }); notice({ kind: "bad", text: `Restoring ${app.name} failed: ${e.message.split("\n")[0]}`, link: `#/app/${app.id}/backups` }); });
   return id;
 }
@@ -146,7 +146,7 @@ export function command(app, text, schedule = null) {
   if (!cmd || cmd.length > 4000) throw new UserError("Enter a command");
   const container = running(app), id = started(app, "command", { schedule_id: schedule?.id ?? null, command: cmd });
   let output = "";
-  docker(["exec", container, "sh", "-c", cmd], { timeout: 30 * 60_000, onOutput: (s) => { output = (output + s).slice(-60_000); } }).then(
+  onServer(app.server_id, () => docker(["exec", container, "sh", "-c", cmd], { timeout: 30 * 60_000, onOutput: (s) => { output = (output + s).slice(-60_000); } })).then(
     () => finish(id, { status: "done", output }),
     (e) => { finish(id, { status: "failed", output: `${output}${output ? "\n" : ""}${e.code ? `Exit code ${e.code}` : e.message}` }); if (schedule) notice({ kind: "bad", text: `Task ${schedule.name} of ${app.name} failed`, link: `#/app/${app.id}/tasks` }); });
   return id;
@@ -186,8 +186,8 @@ export async function recoverJobs() {
   const cut = all("SELECT * FROM job WHERE status = 'running'");
   run("UPDATE job SET status = 'failed', output = CASE kind WHEN 'restore' THEN 'The panel restarted during this. The data may be incomplete: restore again.' ELSE 'The panel restarted during this' END, finished = ? WHERE status = 'running'", Date.now());
   for (const { app_id } of cut) {
-    const a = get("SELECT container FROM app WHERE id = ?", app_id);
-    if (a?.container) await docker(["unpause", a.container]).catch(() => {});
+    const a = get("SELECT container, server_id FROM app WHERE id = ?", app_id);
+    if (a?.container) await onServer(a.server_id, () => docker(["unpause", a.container], { timeout: 20_000 })).catch(() => {});
   }
 }
 export const deleteBackupsOf = (app) => fs.rmSync(path.join(dataDir, "backups", String(app.id)), { recursive: true, force: true });
