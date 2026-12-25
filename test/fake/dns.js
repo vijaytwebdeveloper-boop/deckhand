@@ -14,6 +14,7 @@ import path from "node:path";
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, options) => {
   const u = new URL(input);
+  if (u.host === "api.ipify.org") return new Response("203.0.113.7");
   if (["discord.com", "api.telegram.org", "hooks.slack.com"].includes(u.host)) {
     if (fs.existsSync(path.join(process.env.FAKE_HOME, "chat-broken"))) return new Response(null, { status: 404 });
     fs.appendFileSync(path.join(process.env.FAKE_HOME, "chat.log"), `${JSON.stringify({ url: u.href, ...JSON.parse(options.body) })}\n`);
@@ -35,3 +36,15 @@ globalThis.fetch = async (input, options) => {
   if (route.endsWith("/branches")) return Response.json([{ name: "main" }, { name: "dev" }]);
   return Response.json({}, { status: 404 });
 };
+
+// Public DNS and certificates. Everything named good is set up right, on the server 203.0.113.7.
+import tls from "node:tls";
+import { EventEmitter } from "node:events";
+const none = () => { throw Object.assign(new Error("none"), { code: "ENODATA" }); };
+Object.assign(dns.promises.Resolver.prototype, {
+  resolve4: async (h) => (h.startsWith("good") ? ["203.0.113.7"] : h.startsWith("nocert") ? ["203.0.113.7"] : h.startsWith("wrong") ? ["198.51.100.9"] : h.startsWith("cloud") ? ["104.16.1.1"] : none()),
+  resolve6: async () => none(),
+  resolveSoa: async (h) => (h === "example.com" ? { nsname: "x" } : none()),
+  resolveNs: async () => ["amy.ns.cloudflare.com"],
+});
+tls.connect = ({ servername }) => { const s = Object.assign(new EventEmitter(), { authorized: /^(good|cloud)/.test(servername), destroy() {} }); setImmediate(() => s.emit("secureConnect")); return s; };

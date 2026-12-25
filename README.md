@@ -128,6 +128,18 @@ port, or the one named in Settings. The app's variables fill `${NAME}` in the fi
 Servers > Add a server shows a key to allow on the other machine, which needs Docker 24 or newer and free ports 80 and 443. Deckhand builds and runs apps there through
 SSH, with a proxy of its own on that server; point the app's domain to it. An app stays on the server it was created on.
 
+## Domains
+
+App > Domains connects a domain: enter it, add the DNS record shown there, and the page follows along until DNS points to the server and the HTTPS certificate is there.
+It names your DNS provider when it knows it, and says what is wrong when a domain leads elsewhere. The first domain is the main one; the others can be sent to it.
+DNS is asked at 1.1.1.1 and 8.8.8.8. Without an `sslip.io` address in `.env`, the server's public IP address comes from api.ipify.org.
+If another web server holds ports 80 and 443, it has to pass each domain on to Deckhand's proxy.
+
+## Monitoring
+
+Monitoring shows CPU, memory, disk and load of the server you choose, from the last 30 minutes to 30 days. There is no agent to install: once a minute the panel reads
+`/proc`, on other servers over the SSH connection it already has, and writes one line to its database. That is about 3 MB of disk per server for 30 days.
+
 ## Users
 
 Admin: everything. Member: creates and manages all apps, including their variables. Viewer: sees apps, deployments and logs, but no variables and changes nothing.
@@ -135,7 +147,7 @@ There are no separate teams: a member works with every app.
 
 ## Proxy
 
-Per app, in Settings: send other domains to the first one, password protection, largest upload, and own Caddyfile rules (admins only). A rule that Caddy refuses is not
+Per app, in Settings: password protection, largest upload, and own Caddyfile rules (admins only). A rule that Caddy refuses is not
 used. The Proxy page shows state, log and configuration, and restarts it.
 
 ## Notifications
@@ -156,6 +168,6 @@ and backups of Compose apps. If you need those now, use Coolify itself.
 
 ## Code
 
-`src/deploy.js` queue, build, rollout, recovery · `src/buildplan.js`, `src/languages.js` build detection · `src/stack.js` Docker Compose · `src/servers.js`, `src/where.js` other servers · `src/users.js` · `src/env.js` variables · `src/proxy.js` Caddy · `src/sources.js` GitHub, GitLab, Gitea · `src/jobs.js` backups and commands · `src/s3.js` · `src/cron.js` ·
+`src/deploy.js` queue, build, rollout, recovery · `src/buildplan.js`, `src/languages.js` build detection · `src/stack.js` Docker Compose · `src/servers.js`, `src/where.js` other servers · `src/users.js` · `src/env.js` variables · `src/proxy.js` Caddy · `src/metrics.js` monitoring · `src/domains.js` DNS and certificate checks · `src/sources.js` GitHub, GitLab, Gitea · `src/jobs.js` backups and commands · `src/s3.js` · `src/cron.js` ·
 `src/notify.js` messages · `src/diagnose.js` error causes · `src/live.js`, `src/watch.js` live updates · `src/server.js` API, sign-in, webhook ·
 `public/` interface · `test/fake/` the pretend Docker

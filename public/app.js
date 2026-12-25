@@ -117,6 +117,7 @@ async function show() {
       : name === "integrations" ? await (tab === "storage" ? storagePage() : tab === "notifications" ? notifications(p) : integrations(p))
       : name === "source" ? await sourcePage(Number(id) || null)
       : name === "servers" ? await serversPage(p)
+      : name === "monitoring" ? await monitoringPage(p, Number(id) || 0)
       : name === "proxy" ? await proxyPage(p, Number(id) || 0)
       : name === "shared" ? await sharedPage()
       : name === "users" ? await usersPage()
@@ -139,7 +140,7 @@ const painter = (paint) => { let last; return (data) => { const now = JSON.strin
 
 function layout(content) {
   const [, name = "", tab = ""] = /^#\/(\w+)?(?:\/\d+)?(?:\/(\w+))?/.exec(location.hash) ?? [];
-  const here = name === "integrations" ? tab || "sources" : name === "source" ? "sources" : ["errors", "new", "servers", "proxy", "shared", "users", "account"].includes(name) ? name : "apps";
+  const here = name === "integrations" ? tab || "sources" : name === "source" ? "sources" : ["errors", "new", "servers", "monitoring", "proxy", "shared", "users", "account"].includes(name) ? name : "apps";
   const item = (key, href, text, extra) => h("a", { href, "aria-current": here === key ? "page" : null, onclick: () => open(false) }, text, extra);
   const menu = h("button", { class: "menu", "aria-expanded": "false", "aria-controls": "side", onclick: () => open(!side.classList.contains("open")) }, "Menu");
   const open = (yes) => { side.classList.toggle("open", yes); menu.setAttribute("aria-expanded", yes); };
@@ -149,7 +150,7 @@ function layout(content) {
     h("nav", { "aria-label": "Main" }, mayChange() && h("a", { class: "button primary", href: "#/new", "aria-current": here === "new" ? "page" : null }, "New app"),
       item("apps", "#/", "Apps"), item("errors", "#/errors", "Errors", h("span", { id: "errors", class: "count", hidden: true })),
       mayChange() && item("shared", "#/shared", "Shared variables"),
-      h("p", null, "Infrastructure"), item("servers", "#/servers", "Servers"), admin() && item("proxy", "#/proxy", "Proxy"),
+      h("p", null, "Infrastructure"), item("servers", "#/servers", "Servers"), item("monitoring", "#/monitoring", "Monitoring"), admin() && item("proxy", "#/proxy", "Proxy"),
       mayChange() && [h("p", null, "Integrations"), item("sources", "#/integrations", "Sources")], admin() && [item("storage", "#/integrations/storage", "Backup storage"), item("notifications", "#/integrations/notifications", "Notifications")],
       h("p", null, "People"), admin() && item("users", "#/users", "Users"), item("account", "#/account", "My account", h("span", { class: "dim small" }, me.name))),
     h("div", { class: "foot" }, look, h("button", { onclick: act(async () => { await api("/logout", {}); disconnect(); show(); }) }, "Sign out")));
@@ -377,13 +378,12 @@ function fields(a, isNew, sources = [], servers = []) {
         input("publish_dir", "Output folder", "Only for a site that is built to files and not found by itself, like dist"),
       ] : input("image", "Docker image", null, { required: true, placeholder: "nginx:alpine" }))),
     h("section", { class: "card" }, h("h2", null, "Address and start-up"), h("div", { class: "fields" },
-      input("domains", "Domains", "Separate with commas. HTTPS certificates are automatic once DNS points here. Leave empty to keep it private.", { placeholder: "crm.example.com" }),
+      isNew && input("domains", "Domains", "Separate with commas. HTTPS certificates are automatic once DNS points here. Leave empty to keep it private.", { placeholder: "crm.example.com" }),
       input("port", "Port", "The port the app listens on, also given to it as PORT", { required: true, type: "number", min: 1, max: 65535 }),
       input("health_path", "Health check path", "Must answer with a status below 400. Empty: only checks that the port is open."),
       input("health_seconds", "Start-up time (seconds)", "A new version that is not healthy by then is not used", { type: "number", min: 2, max: 1800, value: a.health_seconds ?? 90 }),
       input("memory_mb", "Memory limit (MB)", "0 means no limit", { type: "number", min: 0, value: a.memory_mb ?? 0 }))),
     !isNew && h("section", { class: "card" }, h("h2", null, "Proxy"), h("div", { class: "fields" },
-      h("label", { class: "check wide" }, h("input", { type: "checkbox", name: "redirect", checked: !!a.redirect }), "Send visitors of the other domains to the first one (for example www)"),
       input("auth_user", "Password protection: user name", "Empty: everyone may visit", { autocomplete: "off" }),
       h("label", null, "Password protection: password", h("input", { name: "auth_password", type: "password", autocomplete: "new-password" }), h("small", null, a.auth_user ? "Leave empty to keep the saved one" : "Asked by the browser before the app opens")),
       input("body_mb", "Largest upload (MB)", "0 means no limit", { type: "number", min: 0, value: a.body_mb ?? 0 }),
@@ -433,17 +433,19 @@ async function appPage(p, id, tab) {
     const r = await api(`/apps/${id}/${path}`, body);
     if (r.deployment) go(`#/deployment/${r.deployment}`); else toast(message);
   });
-  const tabs = { deployments: "Deployments", logs: "Logs", ...(mayChange() ? { env: "Variables", ...(a.type === "compose" ? {} : { backups: "Backups" }), tasks: "Commands", settings: "Settings", ...(isRepo(a.type) ? { webhook: "Auto deploy" } : {}) } : {}) };
-  const panes = { deployments, logs, env: variables, backups, tasks, settings, webhook };
+  const tabs = { deployments: "Deployments", logs: "Logs", ...(mayChange() ? { domains: "Domains", env: "Variables", ...(a.type === "compose" ? {} : { backups: "Backups" }), tasks: "Commands", settings: "Settings", ...(isRepo(a.type) ? { webhook: "Auto deploy" } : {}) } : {}) };
+  const panes = { deployments, logs, domains: domainsPane, env: variables, backups, tasks, settings, webhook };
   const head = h("div", { class: "head" });
   const paint = painter(({ a, runtime }) => head.replaceChildren(
-    h("div", { class: "row spread" }, h("div", null, h("h1", null, a.name), h("div", { class: "row small" }, status(appStatus(a, runtime)), links(a.domains).map((u) => h("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, u.replace("https://", ""))))),
+    h("div", { class: "row spread" }, h("div", null, h("h1", null, a.name), h("div", { class: "row small" }, status(appStatus(a, runtime)), links(a.domains).map((u) => h("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, u.replace("https://", ""))), !a.domains && isRepo(a.type) && mayChange() && h("a", { href: `#/app/${id}/domains` }, "Connect a domain"))),
       mayChange() && h("div", { class: "row" }, h("button", { class: "primary", onclick: post("deploy") }, "Deploy"),
         a.container && h("button", { onclick: post("restart"), title: "Same version, with the current settings and variables" }, a.stopped ? "Start" : "Restart"),
         a.container && !a.stopped && h("button", { onclick: post("stop", "Stopped") }, "Stop"))),
     ...(a.pending && !a.busy && mayChange() ? [h("div", { class: "card row spread pending" }, h("span", null, h("b", null, "Changes are not in use yet. "), "Restart applies them to the running app. Deploy if the build needs them too."), h("button", { onclick: post("restart") }, "Restart now"))] : [])));
   const pane = await ((tabs[tab] && panes[tab]) || deployments)(a, p);
-  const update = async (o) => { paint({ a: { name: a.name, domains: a.domains, busy: a.busy, container: a.container, stopped: a.stopped, pending: a.pending, last: a.last && { status: a.last.status } }, runtime: o.apps.find((x) => x.id === id)?.runtime }); };
+  // Until every domain is connected, look again now and then.
+  if (pane.check) p.every(10_000, pane.check);
+  const update = async (o) => { paint({ a: { name: a.name, type: a.type, domains: a.domains, busy: a.busy, container: a.container, stopped: a.stopped, pending: a.pending, last: a.last && { status: a.last.status } }, runtime: o.apps.find((x) => x.id === id)?.runtime }); };
   await update(await api("/overview"));
   p.change = async () => {
     const [n, o] = await Promise.all([api(`/apps/${id}`), api("/overview")]);
@@ -487,10 +489,10 @@ async function errorsPage(p) {
 async function serversPage(p) {
   const box = h("div"), first = await api("/servers");
   const paint = painter((servers) => box.replaceChildren(h("section", { class: "card scroll" }, h("table", null, h("tbody", null,
-    h("tr", null, h("td", null, h("b", null, "This server")), h("td", { class: "dim" }, "The panel runs here"), h("td", null, status(["ok", "Connected"])), h("td", { class: "end" }, admin() && h("a", { class: "button small", href: "#/proxy" }, "Proxy"))),
+    h("tr", null, h("td", null, h("b", null, "This server")), h("td", { class: "dim" }, "The panel runs here"), h("td", null, status(["ok", "Connected"])), h("td", { class: "end" }, h("div", { class: "row end" }, h("a", { class: "button small", href: "#/monitoring" }, "Monitoring"), admin() && h("a", { class: "button small", href: "#/proxy" }, "Proxy")))),
     servers.map((s) => h("tr", null, h("td", null, h("b", null, s.name), h("div", { class: "dim small" }, `${s.apps} ${s.apps === 1 ? "app" : "apps"}`)), h("td", { class: "mono" }, `${s.user}@${s.host}${s.port === 22 ? "" : `:${s.port}`}`), h("td", null, status(s.error ? ["bad", s.error] : ["ok", "Connected"])),
-      h("td", { class: "end" }, admin() && h("div", { class: "row end" }, h("a", { class: "button small", href: `#/proxy/${s.id}` }, "Proxy"), h("button", { class: "small", onclick: act(async () => { try { await api(`/servers/${s.id}/check`, {}); toast("Works"); } finally { fill(); } }) }, "Check"),
-        h("button", { class: "small danger", onclick: act(async () => { const gone = s.error && s.apps > 0; if (!confirm(gone ? `${s.name} cannot be reached. Forget it together with its ${s.apps} app(s)? Containers and data that still exist there are not touched.` : `Remove ${s.name}? Its proxy is stopped too.`)) return; await api(`/servers/${s.id}/delete`, { force: gone }); fill(); }) }, "Remove"))))))))));
+      h("td", { class: "end" }, h("div", { class: "row end" }, h("a", { class: "button small", href: `#/monitoring/${s.id}` }, "Monitoring"), admin() && [h("a", { class: "button small", href: `#/proxy/${s.id}` }, "Proxy"), h("button", { class: "small", onclick: act(async () => { try { await api(`/servers/${s.id}/check`, {}); toast("Works"); } finally { fill(); } }) }, "Check"),
+        h("button", { class: "small danger", onclick: act(async () => { const gone = s.error && s.apps > 0; if (!confirm(gone ? `${s.name} cannot be reached. Forget it together with its ${s.apps} app(s)? Containers and data that still exist there are not touched.` : `Remove ${s.name}? Its proxy is stopped too.`)) return; await api(`/servers/${s.id}/delete`, { force: gone }); fill(); }) }, "Remove")])))))))));
   const fill = async () => paint((await api("/servers")).servers);
   paint(first.servers); p.change = fill;
   return [h("h1", null, "Servers"), box, admin() && h("form", { class: "card", onsubmit: act(async (e) => { await api("/servers", Object.fromEntries(new FormData(e.target))); toast("Connected. Choose it when you create an app."); show(); }) },
@@ -498,6 +500,45 @@ async function serversPage(p) {
     h("div", null, h("b", null, "1. Allow this key on that server"), h("p", { class: "dim small" }, "Run this there, as the user you enter below:"), h("div", { class: "row" }, h("code", { class: "mono key" }, `mkdir -p ~/.ssh && echo '${first.key}' >> ~/.ssh/authorized_keys`), h("button", { type: "button", onclick: act(async () => { await navigator.clipboard.writeText(`mkdir -p ~/.ssh && echo '${first.key}' >> ~/.ssh/authorized_keys`); toast("Copied"); }) }, "Copy"))),
     h("b", null, "2. Connect"), h("div", { class: "fields" }, field("name", "Name", null, { required: true, maxlength: 60 }), field("host", "IP address or host name", null, { required: true, placeholder: "203.0.113.10" }), field("user", "SSH user", "root, or a user in the docker group", { value: "root", required: true }), field("port", "SSH port", null, { type: "number", min: 1, max: 65535, value: 22 })),
     h("div", null, h("button", { class: "primary" }, "Connect")))];
+}
+
+const ranges = { 30: "Last 30 minutes", 60: "Last hour", 720: "Last 12 hours", 1440: "Last 24 hours", 10080: "Last 7 days", 43200: "Last 30 days" };
+let range = 60;
+async function monitoringPage(p, id) {
+  const [{ servers }, { chart }] = await Promise.all([api("/servers"), import("./chart.js")]), server = servers.find((s) => s.id === id);
+  if (id && !server) throw new Error("Server not found");
+  const percent = (v) => `${v < 10 && v % 1 ? v.toFixed(1) : Math.round(v)}%`, number = (v) => v.toFixed(v % 1 ? 2 : 0);
+  const kinds = [
+    { title: "CPU", wide: true, value: (x) => x.cpu, format: percent, detail: (x) => (x.peak - x.cpu >= 1 ? ` average, ${percent(x.peak)} at most` : ""), max: () => 100, now: (n) => [n.cpu == null ? "…" : percent(n.cpu), `of ${n.cpus} ${n.cpus === 1 ? "core" : "cores"}`] },
+    { title: "Memory", value: (x) => x.memory, format: percent, max: () => 100, now: (n) => [percent((n.memory / n.memory_total) * 100), `${gb(n.memory)} of ${gb(n.memory_total)}`] },
+    { title: "Disk", value: (x) => x.disk, format: percent, max: () => 100, now: (n) => (n.disk_total ? [percent((n.disk / n.disk_total) * 100), `${gb(n.disk)} of ${gb(n.disk_total)}`] : ["…", ""]) },
+    { title: "Load", wide: true, value: (x) => x.load, format: number, max: (d) => Math.max(d.now?.cpus ?? 1, Math.ceil(Math.max(0, ...d.points.map((x) => x.load)))), now: (n) => [n.load.toFixed(2), `${n.cpus} means that all cores are busy`] },
+  ].map((k) => ({ ...k, plot: chart(k.title, k), figure: h("div", { class: "figure" }) }));
+  const charts = h("div", { class: "charts" }, kinds.map((k) => h("section", { class: `card ${k.wide ? "wide" : ""}` }, h("div", { class: "row spread" }, h("h2", null, k.title), k.figure), k.plot.el)));
+  const up = h("span", { class: "dim small" }), rows = h("tbody"), table = h("details", { class: "card" }, h("summary", null, "Values as a table"), h("div", { class: "scroll" }, h("table", null, h("thead", null, h("tr", null, ["Time", "CPU", "CPU at most", "Memory", "Disk", "Load"].map((t) => h("th", null, t)))), rows)));
+  let data, turn = 0;
+  const list = () => { if (table.open && data) rows.replaceChildren(...data.points.toReversed().map((x) => h("tr", null, [new Date(x.at).toLocaleString(), percent(x.cpu), percent(x.peak), percent(x.memory), x.disk == null ? "" : percent(x.disk), x.load.toFixed(2)].map((t) => h("td", null, t))))); };
+  table.addEventListener("toggle", list);
+  const fill = async () => {
+    const mine = ++turn, d = await api(`/metrics/${id}?minutes=${range}`);
+    if (mine !== turn) return;
+    data = d;
+    const n = d.now, days = n && Math.floor(n.uptime / 86400), hours = n && Math.floor(n.uptime / 3600) % 24;
+    up.replaceChildren(status(n ? ["ok", "Reporting"] : ["bad", "No answer"]), n ? ` Running for ${days ? `${days} d ` : ""}${hours} h` : server?.error ? ` ${server.error}` : "");
+    for (const k of kinds) {
+      const [big, small] = n ? k.now(n) : ["–", ""];
+      k.figure.replaceChildren(h("b", null, big), h("span", { class: "dim small" }, small));
+      k.plot.set({ ...d, max: k.max(d) });
+    }
+    list(); charts.classList.remove("old");
+  };
+  await fill();
+  p.every(10_000, fill);
+  const pick = h("select", { onchange: (e) => { range = Number(e.target.value); charts.classList.add("old"); fill().catch((err) => { charts.classList.remove("old"); toast(err.message, true); }); } }, Object.entries(ranges).map(([k, t]) => h("option", { value: k }, t)));
+  pick.value = range;
+  return [h("div", { class: "row spread" }, h("h1", null, "Monitoring"), up),
+    h("div", { class: "filters" }, h("label", null, "Time", pick), h("label", null, "Server", h("select", { onchange: (e) => go(`#/monitoring/${e.target.value}`) }, h("option", { value: 0 }, "This server"), servers.map((s) => h("option", { value: s.id, selected: s.id === id }, `${s.name} (${s.host})`))))),
+    charts, table];
 }
 
 async function proxyPage(p, id) {
@@ -687,6 +728,79 @@ async function tasks(a) {
     h("section", { class: "card stack scroll" }, h("h2", null, "Scheduled commands"), plan, h("form", { onsubmit: act(async (e) => { await api(`/apps/${a.id}/schedules`, { kind: "command", ...Object.fromEntries(new FormData(e.target)) }); e.target.reset(); toast("Added"); fill(); }) },
       h("div", { class: "fields" }, field("name", "Name", null, { required: true, maxlength: 60 }), field("command", "Command", null, { required: true, spellcheck: "false", class: "mono" }), when()), h("div", null, h("button", null, "Add schedule")))));
   el.update = () => fill().catch(() => {});
+  return el;
+}
+
+/** What the checks of a domain mean: colour, words, and what to do next. */
+function domainState(d, a, ip) {
+  const free = d.host.endsWith(".sslip.io");
+  if (d.dns === "missing") return ["wait", "Waiting for DNS", "Add this record where the domain is managed. It usually works within minutes, sometimes it takes hours.", true];
+  if (d.dns === "wrong") return ["bad", "Points to another server", `It leads to ${d.found.filter((x) => x !== ip).join(", ")} now. Change it to this one, and remove other A records of this name.`, !free];
+  if (d.dns === "unknown") return ["dim", "Could not be checked", ip ? "The name servers did not answer. This is tried again." : "The public address of this server could not be found, so the DNS record cannot be compared."];
+  if (a.stopped || !a.container) return ["dim", "Ready", a.stopped ? "The domain works again when the app is started." : "The domain works after the first successful deployment."];
+  if (d.https === "waiting") return ["wait", "Waiting for HTTPS", [d.dns === "proxied" ? "Cloudflare passes visitors on, but this server has no certificate yet. If it stays like this, set the record to \"DNS only\" at Cloudflare. " : "DNS is right. The certificate normally arrives within a minute. ",
+    d.six?.length ? `The domain also has an IPv6 (AAAA) record, ${d.six.join(", ")}. Remove it unless it belongs to this server.` : "If it does not, check that ports 80 and 443 are open and lead to Deckhand's proxy, not to another web server."]];
+  return ["ok", d.dns === "proxied" ? "Connected through Cloudflare" : "Connected", d.https === "off" ? "Without HTTPS" : null];
+}
+
+function domainsPane(a) {
+  const list = h("div", { class: "stack" }), extra = h("div");
+  const names = () => a.domains.split(", ").filter(Boolean);
+  const copy = (text, what) => h("button", { type: "button", class: "small", "aria-label": `Copy ${what}`, onclick: act(async () => { await navigator.clipboard.writeText(text); toast("Copied"); }) }, "Copy");
+  let known = null, turn = 0;
+  const save = async (domains, message, redirect) => {
+    await api(`/apps/${a.id}/domains`, { domains: domains.join(", "), redirect });
+    a.domains = domains.join(", ");
+    if (redirect !== undefined) a.redirect = redirect;
+    draw(); toast(message);
+    check().catch(() => {});
+  };
+
+  const card = (domain, i) => {
+    const d = known?.domains.find((x) => x.domain === domain), [cls, text, help, record] = d ? domainState(d, a, known.ip) : ["dim", "Checking…"];
+    const url = links(domain)[0], first = i === 0 && names().length > 1;
+    const step = (state, title) => h("li", { class: state }, title, h("span", { class: "sr" }, { done: ": done", now: ": waiting", todo: ": not yet" }[state]));
+    const dns = d && ["ok", "proxied"].includes(d.dns), done = cls === "ok";
+    return h("section", { class: "card domain", "aria-label": domain },
+      h("div", { class: "row spread" }, h("div", { class: "who" }, h("div", { class: "row" }, h("a", { class: "name", href: url, target: "_blank", rel: "noopener noreferrer" }, domain.replace("http://", "")), first && h("span", { class: "tag" }, "Main")), status([cls, text])),
+        h("div", { class: "row" }, i > 0 && h("button", { class: "small", onclick: act(() => save([domain, ...names().filter((x) => x !== domain)], `${domain} is the main domain now`)) }, "Make main"),
+          h("button", { class: "small danger", "aria-label": `Remove ${domain}`, onclick: act(async () => { if (confirm(`Remove ${domain}? Visitors no longer reach ${a.name} there. The DNS record stays until you delete it.`)) await save(names().filter((x) => x !== domain), "Removed"); }) }, "Remove"))),
+      d && !done && d.dns !== "unknown" && h("ol", { class: "steps" }, step("done", "Added"), step(dns ? "done" : "now", "DNS points here"), d.https !== "off" && step(d.https === "ok" ? "done" : dns ? "now" : "todo", "HTTPS certificate")),
+      help && h("p", { class: "dim" }, help),
+      record && known.ip && h("div", { class: "record" },
+        h("dl", null, h("div", null, h("dt", null, "Type"), h("dd", null, h("code", { class: "mono" }, "A"))),
+          h("div", null, h("dt", null, "Name"), h("dd", null, h("code", { class: "mono" }, d.name ?? d.host), copy(d.name ?? d.host, "the name"))),
+          h("div", null, h("dt", null, "Value"), h("dd", null, h("code", { class: "mono" }, known.ip), copy(known.ip, "the address")))),
+        d.provider && h("a", { class: "button small", href: d.provider.url, target: "_blank", rel: "noopener noreferrer" }, `Open ${d.provider.name}`)));
+  };
+  // The focus would be lost with every check otherwise.
+  const paint = painter(() => {
+    list.replaceChildren(...names().map(card));
+    extra.replaceChildren(...(names().length > 1 ? [h("section", { class: "card" }, h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!a.redirect, onchange: async (e) => { const box = e.target; box.disabled = true; try { await save(names(), "Saved", box.checked); } catch (err) { box.checked = !box.checked; toast(err.message, true); } finally { box.disabled = false; } } }), h("span", null, `Send visitors of the other domains to ${names()[0].replace("http://", "")}`)))] : []));
+    offer.replaceChildren(...(known?.free ? [h("span", { class: "dim small" }, "No domain of your own? This one is free and needs no DNS record:"), h("button", { type: "button", class: "small", onclick: act(() => save([...names(), known.free], "Added")) }, `Use ${known.free.replace("http://", "")}`)] : []));
+  });
+  const draw = () => paint([a.domains, a.redirect, a.container, a.stopped, known]);
+  const check = async () => { const mine = ++turn, r = await api(`/apps/${a.id}/domains`); if (mine === turn) { known = r; draw(); } };
+
+  // A whole address may be pasted; only its host counts. "http://" stays, it means: without HTTPS.
+  const clean = (s) => s.trim().toLowerCase().replace(/^https:\/\//, "").replace(/^((?:http:\/\/)?[^/?#]*).*$/, "$1");
+  const input = h("input", { name: "domain", required: true, autocomplete: "off", autocapitalize: "none", spellcheck: "false", inputmode: "url", placeholder: "app.example.com", oninput: () => hint() });
+  const also = h("input", { type: "checkbox", checked: true }), alsoText = h("span"), www = h("label", { class: "check", hidden: true }, also, alsoText), offer = h("div", { class: "row" });
+  const hint = () => { const d = clean(input.value); www.hidden = !/^(?!www\.)[a-z0-9-]+\.([a-z]{2,}|(co|com|org|net|ac|gov|edu)\.[a-z]{2})$/.test(d); alsoText.textContent = `Also connect www.${d}`; };
+  const form = h("form", { class: "card connect", onsubmit: act(async () => {
+    const d = clean(input.value), add = [d, ...(!www.hidden && also.checked ? [`www.${d}`] : [])].filter((x) => !names().includes(x));
+    if (!add.length) throw new Error(`${d} is already connected`);
+    await save([...names(), ...add], "Added");
+    input.value = ""; hint();
+  }) }, h("h2", null, "Connect a domain"),
+  h("label", null, "Domain", h("div", { class: "join" }, input, h("button", { class: "primary" }, "Connect"))), www,
+  h("p", { class: "dim small" }, "You then see the DNS record to add. The HTTPS certificate is set up and renewed by itself."), offer);
+
+  draw();
+  check().catch((e) => toast(e.message, true));
+  const el = h("div", { class: "stack" }, form, list, extra);
+  el.update = (n) => { a = n; draw(); };
+  el.check = check;
   return el;
 }
 

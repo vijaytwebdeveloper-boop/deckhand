@@ -15,6 +15,8 @@ import { deleteChannel, listChannels, saveChannel, testChannel } from "./notify.
 import { containerStates } from "./socket.js";
 import { watch } from "./watch.js";
 import { onServer } from "./where.js";
+import { metrics, startMetrics } from "./metrics.js";
+import { domainStatus } from "./domains.js";
 import { applyProxy, appsDomain, hashFor, panelDomain, proxyInfo, restartProxy } from "./proxy.js";
 import { addServer, checkServer, deleteServer, listServers, pollServers, publicKey, remoteStates } from "./servers.js";
 import { addUser, changeOwnPassword, changeUser, deleteUser, listUsers, needsSetup, resetAdmins, setUp, signInAs } from "./users.js";
@@ -24,7 +26,7 @@ import { UserError, cleanApp, envItems, envText, parseDomains, parseEnv, same, s
 const SESSION_DAYS = 14;
 const publicDir = path.join(import.meta.dirname, "..", "public");
 // Compressed once at the start. A browser that has the current version gets a short "not changed".
-const files = Object.fromEntries([["/", "index.html", "text/html"], ["/app.js", "app.js", "text/javascript"], ["/style.css", "style.css", "text/css"], ["/icon.svg", "icon.svg", "image/svg+xml"]].map(([url, name, type]) => {
+const files = Object.fromEntries([["/", "index.html", "text/html"], ["/app.js", "app.js", "text/javascript"], ["/chart.js", "chart.js", "text/javascript"], ["/style.css", "style.css", "text/css"], ["/icon.svg", "icon.svg", "image/svg+xml"]].map(([url, name, type]) => {
   const plain = fs.readFileSync(path.join(publicDir, name));
   return [url, { type: `${type}; charset=utf-8`, plain, small: zlib.gzipSync(plain, { level: 9 }), etag: `"${sha256(plain).slice(0, 16)}"` }];
 }));
@@ -108,6 +110,16 @@ function checkDomains(app, id = 0) {
   }
 }
 
+/** Saves what the proxy uses. When the proxy refuses it, the old values come back. */
+async function saveProxied(old, values, message) {
+  update("app", old.id, values);
+  try { await applyProxy(undefined, { server: old.server_id }); } catch (e) {
+    const { domains, redirect, body_mb, auth_user, auth_hash, caddy_extra } = old;
+    update("app", old.id, { domains, redirect, body_mb, auth_user, auth_hash, caddy_extra });
+    throw new UserError(`${message} ${e.message}`);
+  }
+}
+
 /** Secrets are only sent when the settings are opened, never in lists. */
 function present(a) {
   const { env, git_token, hook_secret, live_config, expected_env, env_scope, auth_hash, caddy_extra, ...rest } = a;
@@ -143,6 +155,7 @@ const routes = [
   ["POST", /^\/api\/servers$/, async (_, body) => ({ id: await addServer(body) })],
   ["POST", /^\/api\/servers\/(\d+)\/check$/, async ([id]) => { await checkServer(Number(id)); return {}; }],
   ["POST", /^\/api\/servers\/(\d+)\/delete$/, async ([id], body) => { await deleteServer(Number(id), body.force === true); return {}; }],
+  ["GET", /^\/api\/metrics\/(\d+)$/, async ([id], _, url) => metrics(serverOr404(id), Number(url.searchParams.get("minutes")))],
   ["GET", /^\/api\/proxy\/(\d+)$/, async ([id]) => proxyInfo(serverOr404(id))],
   ["POST", /^\/api\/proxy\/(\d+)\/restart$/, async ([id]) => { await restartProxy(serverOr404(id)); return {}; }],
   ["POST", /^\/api\/proxy\/(\d+)\/reload$/, async ([id]) => { await applyProxy(undefined, { force: true, server: serverOr404(id) }); return {}; }],
@@ -226,7 +239,7 @@ const routes = [
   ["POST", /^\/api\/apps\/(\d+)$/, async ([id], body, _, me) => {
     const old = appOr404(id);
     // The name is part of the volume names, so it stays.
-    const app = cleanApp({ ...body, name: old.name, type: old.type });
+    const app = cleanApp({ ...body, name: old.name, type: old.type, domains: body.domains ?? old.domains, redirect: body.redirect ?? old.redirect });
     checkDomains(app, old.id);
     const values = { ...app, source_id: sourceFor(app, body), auto_deploy: body.auto_deploy ? 1 : 0 };
     // Raw rules can publish files of the proxy itself, so only an admin writes them.
@@ -239,12 +252,14 @@ const routes = [
     }
     if (body.git_token) values.git_token = seal(String(body.git_token).trim());
     else if (body.clear_token || (old.repo && new URL(app.repo).origin !== new URL(old.repo).origin)) values.git_token = "";
-    update("app", old.id, values);
-    try { await applyProxy(undefined, { server: old.server_id }); } catch (e) {
-      const { domains, redirect, body_mb, auth_user, auth_hash, caddy_extra } = old;
-      update("app", old.id, { domains, redirect, body_mb, auth_user, auth_hash, caddy_extra });
-      throw new UserError(`Saved, except for the domains and proxy settings. ${e.message}`);
-    }
+    await saveProxied(old, values, "Saved, except for the domains and proxy settings.");
+    return {};
+  }],
+  ["GET", /^\/api\/apps\/(\d+)\/domains$/, async ([id]) => domainStatus(appOr404(id))],
+  ["POST", /^\/api\/apps\/(\d+)\/domains$/, async ([id], body) => {
+    const old = appOr404(id), domains = parseDomains(body.domains).join(", ");
+    checkDomains({ domains }, old.id);
+    await saveProxied(old, { domains, redirect: (body.redirect ?? old.redirect) ? 1 : 0 }, "Nothing was changed.");
     return {};
   }],
   ["POST", /^\/api\/apps\/(\d+)\/env$/, async ([id], body) => {
@@ -404,6 +419,7 @@ if (process.argv[2] === "reset-password") {
     if (used > 0.9 && !full) notice({ kind: "bad", text: `The server's disk is ${Math.round(used * 100)}% full`, link: "#/" });
     full = used > (full ? 0.85 : 0.9);
   }, 600_000).unref();
+  startMetrics();
   pollServers();
   setInterval(() => pollServers().catch((e) => console.error("Servers:", e.message)), 20_000).unref();
   setInterval(() => checkSources().catch((e) => console.error("Sources:", e.message)), 86400_000).unref();
