@@ -8,7 +8,7 @@ import { applyProxy } from "./proxy.js";
 import { onServer } from "./where.js";
 import { busy } from "./deploy.js";
 import { locked } from "./lock.js";
-import { UserError } from "./util.js";
+import { UserError, called } from "./util.js";
 
 const keyFile = path.join(dataDir, "ssh", "id_ed25519");
 export async function publicKey() {
@@ -81,7 +81,7 @@ export async function deleteServer(id, force) {
       run("DELETE FROM app WHERE id = ?", a.id);
     }
   }
-  const used = all("SELECT name FROM app WHERE server_id = ?", id).map((a) => a.name);
+  const used = all("SELECT name, title FROM app WHERE server_id = ?", id).map(called);
   if (used.length) throw new UserError(`Still used by ${used.join(", ")}. Delete these apps first.`);
   const s = get("SELECT * FROM server WHERE id = ?", id);
   if (!s) return;
@@ -100,7 +100,7 @@ export async function pollServers() {
       const text = await onServer(s.id, () => docker(["ps", "--all", "--filter", "label=deckhand.app", "--format", "{{json .}}"], { timeout: 25_000 }));
       const now = Object.fromEntries(text.split("\n").filter(Boolean).map((l) => JSON.parse(l)).map((c) => [c.Names, { state: c.State, status: c.Status }]));
       for (const a of all("SELECT * FROM app WHERE server_id = ? AND container IS NOT NULL AND stopped = 0", s.id)) {
-        if (now[a.container]?.state !== "running" && remoteStates[a.container]?.state === "running" && !busy(a.id) && !locked(a.id)) notice({ kind: "bad", text: `${a.name} stopped by itself on ${s.name}`, link: `#/app/${a.id}/logs` });
+        if (now[a.container]?.state !== "running" && remoteStates[a.container]?.state === "running" && !busy(a.id) && !locked(a.id)) notice({ kind: "bad", text: `${called(a)} stopped by itself on ${s.name}`, link: `#/app/${a.id}/logs` });
         delete remoteStates[a.container];
       }
       Object.assign(remoteStates, now);

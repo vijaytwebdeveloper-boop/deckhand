@@ -49,6 +49,27 @@ test("deploy through a source; its token only goes to its own server", async () 
   await until(async () => !(await call(`/api/apps/${id}`)).busy);
 });
 
+test("a new commit is deployed without a webhook, only with a login, and once", async () => {
+  push("auto", { version: 1 });
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms)), app = async (id) => call(`/api/apps/${id}`);
+  const count = async (id) => (await app(id)).deployments.length, settled = (id, n) => until(async () => { const a = await app(id); return a.deployments.length === n && !a.busy && a; });
+  const { id } = await create({ name: "auto", source_id: tea }), open = await create({ name: "auto-open", repo: "https://git.test/auto", port: 20576 });
+  await until(async () => (await app(id)).watch.at); assert.equal(await count(id), 1);
+  push("auto", { version: 2 });
+  const a = await settled(id, 2);
+  assert.equal(a.deployments[0].reason, "New commit"); assert.equal(a.deployments[0].status, "live"); assert.equal(a.deployments[0].commit_message, "version 2");
+  await wait(1500); assert.equal(await count(id), 2, "once per commit");
+  assert.equal(await count(open.id), 1, "a public repository without a login is left alone"); assert.equal((await app(open.id)).watch, null);
+  // Rolled back: stays so until the next commit.
+  await call(`/api/apps/${id}/rollback`, { deployment: a.deployments[1].id }); await settled(id, 3); await wait(1500); assert.equal(await count(id), 3);
+  push("auto", { version: "3 [skip deploy]" });
+  assert.equal((await settled(id, 4)).deployments[0].status, "cancelled"); await wait(1200); assert.equal(await count(id), 4);
+  // Off, a push, and on again: starts from what is there.
+  await call(`/api/apps/${id}`, { ...(await app(id)), auto_deploy: false }); push("auto", { version: 4 }); await wait(1200);
+  await call(`/api/apps/${id}`, { ...(await app(id)), auto_deploy: true }); await wait(1500); assert.equal(await count(id), 4);
+  push("auto", { version: 5 }); assert.equal((await settled(id, 5)).deployments[0].commit_message, "version 5");
+});
+
 test("a revoked token is noticed and can be replaced", async () => {
   const live = await listen();
   fs.writeFileSync(path.join(home, "revoked"), "");
@@ -67,8 +88,8 @@ test("a revoked token is noticed and can be replaced", async () => {
 test("the webhook is added on GitHub once, with the app's own secret", async () => {
   const src = (await add({ kind: "github", name: "Hook" })).id;
   const { id } = await call("/api/apps", { type: "git", name: "hooked", repo: "https://github.com/team/shop.git", port: 3000, source_id: src });
-  assert.equal((await call(`/api/apps/${id}/hook`, {})).status, 200);
+  await until(async () => (await call(`/api/apps/${id}`)).hook_url); // by itself
   const read = () => JSON.parse(fs.readFileSync(path.join(home, "hook.json"), "utf8")), one = read(), a = await call(`/api/apps/${id}`);
   assert.equal(one.route, "/repos/team/shop/hooks"); assert.equal(one.config.url, `https://panel.test/hooks/git/${id}`); assert.equal(one.config.secret, a.hook_secret); assert.equal(a.auto_deploy, 1);
-  await call(`/api/apps/${id}/hook`, {}); assert.equal(read().route, "/repos/team/shop/hooks/7");
+  assert.equal((await call(`/api/apps/${id}/hook`, {})).status, 200); assert.equal(read().route, "/repos/team/shop/hooks/7");
 });

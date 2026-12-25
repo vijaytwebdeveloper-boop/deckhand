@@ -35,7 +35,13 @@ if (cmd === "compose") {
     const f = read(file), main = f["x-deckhand"].main, s = f.services[main], name = `${p}-${main}-1`;
     fs.writeFileSync(at("stack.json"), JSON.stringify(f));
     if (fs.existsSync(cfile(name))) await stop(read(cfile(name)));
-    await start({ name, ip: "127.0.0.11", env: { PORT: s.ports?.[0] ?? f["x-deckhand"].port, ...s.environment }, volumes: [], app: s.labels["deckhand.app"], ...JSON.parse(s.environment?.FAKE ?? "{}") });
+    const kept = (service, o) => { const volumes = (o.volumes ?? []).filter((v) => v.type === "volume").map((v) => f.volumes[v.source].name); for (const v of volumes) fs.mkdirSync(at("volumes", v), { recursive: true }); return { volumes, service, stack: o.labels["deckhand.stack"] }; };
+    await start({ name, ip: "127.0.0.11", env: { PORT: s.ports?.[0] ?? f["x-deckhand"].port, ...s.environment }, ...kept(main, s), app: s.labels["deckhand.app"], ...JSON.parse(s.environment?.FAKE ?? "{}") });
+    for (const [n, o] of Object.entries(f.services)) if (n !== main && o.environment?.FAKE) {
+      const other = `${p}-${n}-1`;
+      if (fs.existsSync(cfile(other))) await stop(read(cfile(other)));
+      await start({ name: other, ip: "127.0.0.11", env: { ...o.environment }, ...kept(n, o), ...JSON.parse(o.environment.FAKE) });
+    }
   } else if (["stop", "down"].some((x) => args.includes(x))) for (const n of fs.readdirSync(at("containers")).filter((n) => n.startsWith(`${p}-`) && n.endsWith(".json"))) { await stop(read(at("containers", n))); if (args.includes("down")) fs.rmSync(at("containers", n)); }
 } else if (args.includes("hash-password")) console.log("$2a$14$fake");
 else if (cmd === "buildx") {
@@ -49,6 +55,18 @@ else if (cmd === "buildx") {
 } else if (cmd === "pull") { fs.writeFileSync(imageFile(`${args.at(-1).split(":")[0]}@sha256:abc`), "{}");
 } else if (cmd === "image" && sub === "inspect") { if (args.at(-1).startsWith("deckhand/") && !fs.existsSync(imageFile(args.at(-1)))) die("No such image"); console.log(JSON.stringify([`${args.at(-1).split(":")[0]}@sha256:abc`]));
 } else if (cmd === "image" && sub === "rm") { fs.rmSync(imageFile(args[2]));
+} else if (cmd === "run" && args.some((a) => a.includes(":/v/"))) {
+  // The volumes of a Compose app. Nothing that uses them may write meanwhile.
+  const zlib = await import("node:zlib"), out = args.includes("-czf"), vols = opts("--volume").map((v) => v.split(":"));
+  const users = fs.readdirSync(at("containers")).filter((f) => f.endsWith(".json")).map((f) => read(at("containers", f))).filter((c) => alive(c.pid) && c.volumes.some((v) => vols.some(([n]) => n === v)));
+  if (out) {
+    if (users.length && !fs.existsSync(at("paused"))) die("the files change while they are copied");
+    process.stdout.write(zlib.gzipSync(JSON.stringify(vols.map(([n, to]) => [to, fs.readdirSync(at("volumes", n)).filter((f) => f !== "lock").map((f) => [f, fs.readFileSync(at("volumes", n, f), "utf8")])]))));
+  } else {
+    if (users.length) die("a service still runs");
+    const data = Object.fromEntries(JSON.parse(zlib.gunzipSync(fs.readFileSync(0))));
+    for (const [n, to] of vols) { for (const f of fs.readdirSync(at("volumes", n))) fs.rmSync(at("volumes", n, f)); for (const [f, text] of data[to]) fs.writeFileSync(at("volumes", n, f), text); }
+  }
 } else if (cmd === "run" && args.includes("--volumes-from")) {
   // The copy of persistent folders, as JSON inside gzip.
   const [name, ro] = opts("--volumes-from")[0].split(":"), c = container(name), zlib = await import("node:zlib");
@@ -79,18 +97,25 @@ else if (cmd === "buildx") {
   const volumes = opts("--volume").map((v) => v.split(":")[0]);
   for (const v of volumes) fs.mkdirSync(at("volumes", v), { recursive: true });
   await start({ name, image, ip: `127.0.0.${n + 10}`, env, volumes, app: opts("--label")[0].split("=")[1], ...read(imageFile(image)) });
-} else if (cmd === "start") { const c = container(sub); if (!alive(c.pid)) await start(c);
-} else if (cmd === "stop") await stop(container(args.at(-1)));
+} else if (cmd === "start") { for (const n of args.slice(1)) { const c = container(n); if (!alive(c.pid)) await start(c); }
+} else if (cmd === "stop") for (const n of args.slice(3)) await stop(container(n));
 else if (cmd === "rm") { const n = args.at(-1); if (fs.existsSync(cfile(n))) { await stop(read(cfile(n))); fs.rmSync(cfile(n)); } }
+else if (cmd === "logs" && args.includes("--since")) { if (fs.existsSync(at("access.log"))) process.stdout.write(fs.readFileSync(at("access.log"))); }
 else if ((cmd === "inspect" || cmd === "logs") && args.at(-1) === "deckhand-proxy") console.log(cmd === "logs" ? "ready" : JSON.stringify({ Running: true }));
 else if (cmd === "inspect") { const up = alive(container(args.at(-1)).pid); console.log(JSON.stringify({ Running: up, ExitCode: up ? 0 : 1 }));
 } else if (cmd === "logs") process.stdout.write(fs.readFileSync(at("containers", `${args.at(-1)}.log`)));
-else if (cmd === "ps") {
+else if (cmd === "stats") console.log("dh-a-1|41.5MiB / 7.759GiB|0.25%\nbig|1.5GiB / 7.759GiB|12.00%");
+else if (cmd === "ps" && args.includes("--size")) console.log("dh-a-1|running|Up 2 hours|2kB (virtual 100MB)\nold|exited|Exited (0) 1 day ago|0B (virtual 1.5GB)\nbig|running|Up 1 hour|54.4MB (virtual 664MB)");
+else if (cmd === "ps" && args.some((a) => a.startsWith("label=deckhand.stack="))) {
+  for (const f of fs.readdirSync(at("containers")).filter((f) => f.endsWith(".json"))) { const c = read(at("containers", f)); if (c.stack === opts("--filter")[0].split("=")[2]) console.log(`${c.name}|${alive(c.pid) ? "running" : "exited"}|${c.service}`); }
+} else if (cmd === "ps") {
   for (const f of fs.readdirSync(at("containers")).filter((f) => f.endsWith(".json"))) {
     const c = read(at("containers", f)), id = opts("--filter")[0].split("=")[2];
     if (id && c.app !== id) continue;
     console.log(opts("--format")[0] === "{{.Names}}" ? c.name : JSON.stringify({ Names: c.name, State: alive(c.pid) ? "running" : "exited", Status: "" }));
   }
-} else if (cmd === "exec") { if (fs.existsSync(at("proxy-broken"))) die("adapting config: broken");
+} else if (cmd === "exec" && args.at(-1) === "list-modules") console.log(`http.handlers.encode${fs.existsSync(at("plain-proxy")) ? "" : "\nhttp.handlers.replace_response"}`);
+else if (cmd === "exec") { if (fs.existsSync(at("proxy-broken"))) die("adapting config: broken");
 } else if (cmd === "volume") fs.rmSync(at("volumes", args.at(-1)), { recursive: true, force: true });
+else if (cmd === "network" && sub === "connect") container(args[3]);
 else if (cmd !== "update" && sub !== "prune") die(`fake docker does not know: ${args.join(" ")}`);

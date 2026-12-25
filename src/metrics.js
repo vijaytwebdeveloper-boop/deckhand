@@ -1,7 +1,8 @@
 // How busy each server is: one line per minute in the database, nothing kept in memory and nothing installed on the servers.
 import fs from "node:fs";
 import { all, disk, get, run } from "./db.js";
-import { exec } from "./exec.js";
+import { docker, exec } from "./exec.js";
+import { onServer } from "./where.js";
 
 const KEEP = 30 * 86400_000, POINTS = 120;
 const kb = (text, name) => Number(new RegExp(`^${name}:\\s+(\\d+)`, "m").exec(text)?.[1] ?? NaN) * 1024;
@@ -64,6 +65,31 @@ function now(server) {
   }).catch(() => null);
   live.set(server, entry);
   return entry.shown;
+}
+
+const UNITS = { b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12, kib: 1024, mib: 1024 ** 2, gib: 1024 ** 3, tib: 1024 ** 4 };
+/** "41.05MiB" -> bytes. Null when Docker prints no number. */
+export const bytes = (s) => { const m = /^([\d.]+)\s*([kmgt]?i?b)$/i.exec(String(s ?? "").trim()); return m ? Math.round(Number(m[1]) * UNITS[m[2].toLowerCase()]) : null; };
+const held = new Map(); // server -> { at, work }; many open pages cause one reading
+/** Every container of a server, also those of other programs. Only read while somebody looks: nothing is stored. */
+export function containers(server) {
+  const h = held.get(server);
+  if (h && Date.now() - h.at < 10_000) return h.work;
+  const lines = (out) => out.split("\n").filter(Boolean).map((l) => l.split("|"));
+  const work = onServer(server, async () => {
+    const [list, stats] = await Promise.all([
+      docker(["ps", "--all", "--size", "--no-trunc", "--format", "{{.Names}}|{{.State}}|{{.Status}}|{{.Size}}"], { timeout: 30_000 }),
+      docker(["stats", "--no-stream", "--format", "{{.Name}}|{{.MemUsage}}|{{.CPUPerc}}"], { timeout: 30_000 }),
+    ]);
+    const use = new Map(lines(stats).map(([name, memory, cpu]) => [name, { memory: bytes(memory.split("/")[0]), cpu: Number.parseFloat(cpu) || 0 }]));
+    return lines(list).map(([name, state, status, size]) => {
+      const m = /^(.+?) \(virtual (.+)\)$/.exec(size ?? "");
+      return { name, running: state === "running", status, memory: null, cpu: null, ...(state === "running" ? use.get(name) : null), disk: bytes(m?.[1]), image: m ? Math.max(0, bytes(m[2]) - bytes(m[1])) : null };
+    }).sort((a, b) => (b.memory ?? -1) - (a.memory ?? -1) || a.name.localeCompare(b.name));
+  });
+  held.set(server, { at: Date.now(), work });
+  work.catch(() => held.delete(server));
+  return work;
 }
 
 /** At most 120 points: the average of each stretch of time, and the highest CPU in it. */

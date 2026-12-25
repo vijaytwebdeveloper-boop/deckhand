@@ -102,6 +102,14 @@ export function parseDomains(text) {
   }
   return out;
 }
+/** More services of a Compose app that visitors reach, one per line: "api.example.com backend:5000". */
+export function parseServiceDomains(text) {
+  return String(text ?? "").split("\n").map((l) => l.trim()).filter(Boolean).map((line) => {
+    const m = /^(\S+)\s+([a-zA-Z0-9][\w.-]{0,62}):(\d{1,5})$/.exec(line), port = Number(m?.[3]);
+    if (!m || m[1].includes(",") || port < 1 || port > 65535) fail(`"${line}": write a domain, a space, then the service and its port, like api.example.com backend:5000`);
+    return { domain: parseDomains(m[1])[0], service: m[2], port };
+  });
+}
 export const bareHost = (d) => d.replace(/^https?:\/\//, "");
 
 const relPath = (s, label) => {
@@ -110,6 +118,35 @@ const relPath = (s, label) => {
   return p;
 };
 
+export const cleanUpload = (value) => whole(value || 0, 0, 100_000, "Largest upload must be 0 (no limit) to 100000 MB");
+function whole(value, min, max, message) {
+  const n = Number(value);
+  if (String(value).trim() === "" || !Number.isInteger(n) || n < min || n > max) fail(message);
+  return n;
+}
+
+/** Settings most apps never need. Kept as one JSON column; an app without any behaves exactly like these. */
+export const ADVANCED = { no_cache: false, commit: "", cancel_building: false, submodules: false, lfs: false, full_clone: false, stop_seconds: 30, drain_seconds: 0, max_restarts: 0, no_gzip: false, noindex: false };
+export const advancedOf = (app) => ({ ...ADVANCED, ...JSON.parse(app.advanced || "{}") });
+export function cleanAdvanced(input) {
+  const out = Object.fromEntries(Object.entries(ADVANCED).filter(([, v]) => typeof v === "boolean").map(([k]) => [k, input[k] === true || input[k] === "1"]));
+  out.commit = String(input.commit ?? "");
+  if (!["", "run", "build"].includes(out.commit)) fail("SOURCE_COMMIT is for the running app, or for the build too");
+  out.stop_seconds = whole(input.stop_seconds ?? 30, 1, 240, "Time to stop must be 1 to 240 seconds");
+  out.drain_seconds = whole(input.drain_seconds ?? 0, 0, 600, "Time for open connections must be 0 to 600 seconds");
+  out.max_restarts = whole(input.max_restarts ?? 0, 0, 15, "Restarts must be 0 (no limit) to 15");
+  return out;
+}
+
+/** What people call an app. `name` is part of its containers, volumes and address and never changes; `title` is only shown. */
+export const called = (app) => app.title || app.name;
+export function cleanTitle(input) {
+  const title = String(input ?? "").replace(/\s+/g, " ").trim();
+  // Joiners are part of Hindi and of emoji; signs that turn the direction of the text only mislead.
+  if (!/[\p{L}\p{N}]/u.test(title) || title.length > 60 || /[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(title)) fail("Name: use 1 to 60 characters, at least one letter or digit");
+  return title;
+}
+
 export function cleanApp(input) {
   const s = (k) => String(input[k] ?? "").trim();
   const app = { name: s("name").toLowerCase(), type: s("type") };
@@ -117,7 +154,7 @@ export function cleanApp(input) {
   if (app.name.startsWith("deckhand") || app.name === "localhost") fail("This name is reserved");
   if (!["git", "image", "compose"].includes(app.type)) fail("Choose a Git repository, Docker Compose or a Docker image");
 
-  Object.assign(app, { repo: "", branch: "", base_dir: "", dockerfile: "", image: "", build_command: "", start_command: "", publish_dir: "", compose_file: "", service: "" });
+  Object.assign(app, { repo: "", branch: "", base_dir: "", dockerfile: "", image: "", build_command: "", start_command: "", publish_dir: "", compose_file: "", service: "", service_domains: "" });
   if (app.type !== "image") {
     let url;
     try { url = new URL(s("repo")); } catch { fail("Repository: enter its https:// address"); }
@@ -132,6 +169,7 @@ export function cleanApp(input) {
     app.compose_file = relPath(input.compose_file, "Compose file");
     app.service = s("service");
     if (app.service && !/^[a-zA-Z0-9][\w.-]{0,62}$/.test(app.service)) fail("Service name is not valid");
+    if (app.type === "compose") app.service_domains = parseServiceDomains(input.service_domains).map((r) => `${r.domain} ${r.service}:${r.port}`).join("\n");
     app.publish_dir = relPath(input.publish_dir, "Output folder");
     for (const [k, label] of [["build_command", "Build command"], ["start_command", "Start command"]]) {
       app[k] = s(k);
@@ -153,9 +191,11 @@ export function cleanApp(input) {
   app.memory_mb = Number(s("memory_mb") || 0);
   if (!Number.isInteger(app.memory_mb) || app.memory_mb < 0 || (app.memory_mb && app.memory_mb < 16)) fail("Memory limit must be 0 (none) or at least 16 MB");
 
+  app.ga_id = s("ga_id").toUpperCase();
+  if (app.ga_id && !/^G-[A-Z0-9]{4,20}$/.test(app.ga_id)) fail("Google Analytics: the Measurement ID looks like G-XXXXXXXXXX");
   app.redirect = input.redirect ? 1 : 0;
-  app.body_mb = Number(s("body_mb") || 0);
-  if (!Number.isInteger(app.body_mb) || app.body_mb < 0 || app.body_mb > 100_000) fail("Largest upload must be 0 (no limit) to 100000 MB");
+  app.join_apps = app.type === "compose" && input.join_apps ? 1 : 0;
+  app.body_mb = cleanUpload(input.body_mb);
 
   const mounts = [];
   for (const m of s("mounts").split(/[\n,]+/).map((x) => x.trim().replace(/\/+$/, "")).filter(Boolean)) {

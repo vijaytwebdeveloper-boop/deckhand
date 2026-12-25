@@ -63,15 +63,20 @@ db.exec(`
     server INTEGER NOT NULL, at INTEGER NOT NULL, cpu REAL NOT NULL, memory INTEGER NOT NULL, memory_total INTEGER NOT NULL,
     disk INTEGER NOT NULL, disk_total INTEGER NOT NULL, load REAL NOT NULL, PRIMARY KEY (server, at)
   ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS traffic (
+    app_id INTEGER NOT NULL REFERENCES app(id) ON DELETE CASCADE, hour INTEGER NOT NULL, path TEXT NOT NULL, requests INTEGER NOT NULL, bytes INTEGER NOT NULL,
+    s2 INTEGER NOT NULL, s3 INTEGER NOT NULL, s4 INTEGER NOT NULL, s5 INTEGER NOT NULL, times TEXT NOT NULL, PRIMARY KEY (app_id, hour, path)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS visitor (app_id INTEGER NOT NULL REFERENCES app(id) ON DELETE CASCADE, hour INTEGER NOT NULL, who TEXT NOT NULL, PRIMARY KEY (app_id, hour, who)) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS deployment_app ON deployment(app_id, id);
 `);
 
 // Columns added after the first version.
 for (const [table, column, type] of [
   ["app", "source_id", "INTEGER"], ["app", "live_config", "TEXT"], ["app", "expected_env", "TEXT NOT NULL DEFAULT '[]'"],
-  ["app", "server_id", "INTEGER"], ["app", "redirect", "INTEGER NOT NULL DEFAULT 0"], ["app", "body_mb", "INTEGER NOT NULL DEFAULT 0"], ["app", "env_scope", "TEXT NOT NULL DEFAULT '{}'"], ["session", "user_id", "INTEGER"], ["deployment", "by", "TEXT"],
-  ...["compose_file", "service", "auth_user", "auth_hash", "caddy_extra", "build_command", "start_command", "publish_dir"].map((c) => ["app", c, "TEXT NOT NULL DEFAULT ''"]),
-  ["deployment", "build_key", "TEXT"], ["deployment", "fresh", "INTEGER NOT NULL DEFAULT 0"], ["deployment", "diagnosis", "TEXT"],
+  ["app", "server_id", "INTEGER"], ["app", "advanced", "TEXT NOT NULL DEFAULT '{}'"], ["app", "redirect", "INTEGER NOT NULL DEFAULT 0"], ["app", "join_apps", "INTEGER NOT NULL DEFAULT 0"], ["app", "body_mb", "INTEGER NOT NULL DEFAULT 0"], ["app", "env_scope", "TEXT NOT NULL DEFAULT '{}'"], ["session", "user_id", "INTEGER"], ["deployment", "by", "TEXT"],
+  ...["compose_file", "service", "service_domains", "ga_id", "auth_user", "auth_hash", "caddy_extra", "build_command", "start_command", "publish_dir", "seen_sha", "hook_url", "ga_tag", "ga_property", "ga_on", "ga_error", "title"].map((c) => ["app", c, "TEXT NOT NULL DEFAULT ''"]),
+  ["job", "service", "TEXT NOT NULL DEFAULT ''"], ["schedule", "service", "TEXT NOT NULL DEFAULT ''"], ["deployment", "build_key", "TEXT"], ["deployment", "fresh", "INTEGER NOT NULL DEFAULT 0"], ["deployment", "diagnosis", "TEXT"],
 ]) {
   if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
 }

@@ -9,6 +9,7 @@ test("names the cause of common failures", () => {
     ["remote: Repository not found.", "", "No access to the repository", "settings"],
     ["Health check did not pass: ECONNREFUSED. The app must", "ready", "Nothing answers on the app's port", "settings"],
     ["Health check did not pass: HTTP status 500 at /. The app", "", "The app answers with an error (status 500)", "settings"],
+    ["The app is not at the top of the repository. Found in: web (index.php).", "", "The app is in a folder of the repository", "settings"],
     ["build failed", "#9 write /app/x: no space left on device", "The server's disk is full", null],
     ["build failed", "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory", "Not enough memory", "settings"],
     ["build failed", "npm error `npm ci` can only install packages when your package.json and package-lock.json are in sync.", "The lock file does not match package.json", null],

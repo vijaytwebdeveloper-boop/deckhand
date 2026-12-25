@@ -12,7 +12,7 @@ export const home = fs.mkdtempSync(path.join(os.tmpdir(), "deckhand-test-"));
 const here = import.meta.dirname, base = `http://127.0.0.1:${PORT}`;
 for (const d of ["containers", "images", "volumes", "repos"]) fs.mkdirSync(path.join(home, d));
 fs.writeFileSync(path.join(home, "gitconfig"), `[url "${pathToFileURL(path.join(home, "repos")).href}/"]\n\tinsteadOf = https://git.test/\n[user]\n\tname = t\n\temail = t@t\n[init]\n\tdefaultBranch = main\n`);
-export const env = { ...process.env, FAKE_HOME: home, FAKE_OWNER: String(process.pid), DATA_DIR: path.join(home, "data"), SECRET_KEY: "test", SETUP_CODE: "code", PANEL_DOMAIN: "panel.test", PANEL_PORT: String(PORT),
+export const env = { ...process.env, WATCH_SECONDS: "0.5", FAKE_HOME: home, FAKE_OWNER: String(process.pid), DATA_DIR: path.join(home, "data"), SECRET_KEY: "test", SETUP_CODE: "code", PANEL_DOMAIN: "panel.test", PANEL_PORT: String(PORT),
   GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"), GIT_ALLOW_PROTOCOL: "file", DOCKER_BIN: JSON.stringify([process.execPath, path.join(here, "docker.js")]) };
 delete env.NODE_TEST_CONTEXT;
 

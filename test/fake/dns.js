@@ -20,6 +20,7 @@ globalThis.fetch = async (input, options) => {
     fs.appendFileSync(path.join(process.env.FAKE_HOME, "chat.log"), `${JSON.stringify({ url: u.href, ...JSON.parse(options.body) })}\n`);
     return new Response(null, { status: 204 });
   }
+  if (u.host === "oauth2.googleapis.com" || u.host === "analyticsadmin.googleapis.com") return google(u, options);
   const api = { "api.github.com": "", "gitlab.com": "/api/v4", "git.test": "/api/v1" }[u.host];
   if (api === undefined) return realFetch(input, options);
   const token = Object.values(options.headers).join(" "), revoked = fs.existsSync(path.join(process.env.FAKE_HOME, "revoked"));
@@ -48,3 +49,29 @@ Object.assign(dns.promises.Resolver.prototype, {
   resolveNs: async () => ["amy.ns.cloudflare.com"],
 });
 tls.connect = ({ servername }) => { const s = Object.assign(new EventEmitter(), { authorized: /^(good|cloud)/.test(servername), destroy() {} }); setImmediate(() => s.emit("secureConnect")); return s; };
+
+// Google Analytics with one account. What was made is kept in google.json.
+import crypto from "node:crypto";
+async function google(u, { method = "GET", headers, body }) {
+  const f = path.join(process.env.FAKE_HOME, "google.json"), db = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : { properties: [], streams: {}, bindings: {} };
+  const answer = (o, status = 200) => { fs.writeFileSync(f, JSON.stringify(db)); return Response.json(o, { status }); };
+  if (u.pathname === "/token") {
+    const [head, claims, sign] = new URLSearchParams(body).get("assertion").split("."), pub = fs.readFileSync(path.join(process.env.FAKE_HOME, "google.pub"));
+    if (!crypto.verify("RSA-SHA256", Buffer.from(`${head}.${claims}`), pub, Buffer.from(sign, "base64url"))) return answer({ error: "invalid_grant", error_description: "Invalid JWT Signature." }, 400);
+    return answer({ access_token: JSON.parse(Buffer.from(claims, "base64url")).scope.split("/").at(-1) });
+  }
+  const scope = headers.authorization.split(" ")[1], data = body && JSON.parse(body), denied = () => answer({ error: { code: 403, message: "denied" } }, 403);
+  if (u.pathname === "/v1beta/accountSummaries") return answer({ accountSummaries: db.empty ? [] : [{ account: "accounts/1", displayName: "Agency" }, { account: "accounts/2", displayName: "Other" }] });
+  if (u.pathname === "/v1beta/properties") { db.properties.push({ name: `properties/${db.properties.length + 100}`, ...data }); return answer(db.properties.at(-1)); }
+  const [, version, p, kind, id] = /^\/(v1\w+)\/(properties\/\d+)\/(\w+)(?:\/(\w+))?$/.exec(u.pathname);
+  if (kind === "dataStreams") {
+    if (method === "GET") return answer({ dataStreams: db.streams[p] });
+    if (fs.existsSync(path.join(process.env.FAKE_HOME, "stream-broken"))) return answer({ error: { message: "try later" } }, 500);
+    db.streams[p] = [{ ...data, webStreamData: { ...data.webStreamData, measurementId: `G-FAKE${p.split("/")[1]}` } }]; return answer(db.streams[p][0]);
+  }
+  if (version !== "v1alpha" || scope !== "analytics.manage.users") return denied();
+  const list = db.bindings[p] ??= [];
+  if (method === "GET") return answer({ accessBindings: list });
+  if (method === "DELETE") { db.bindings[p] = list.filter((b) => !b.name.endsWith(`/${id}`)); return answer({}); }
+  list.push({ name: `${p}/accessBindings/b${list.length + 1}`, ...data }); return answer(list.at(-1));
+}

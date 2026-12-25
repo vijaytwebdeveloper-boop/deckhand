@@ -6,6 +6,8 @@ const inError = [
   [/Remote branch (\S+) not found/, "Branch $1 does not exist", "Check the branch name in Settings.", "settings"],
   [/Authentication failed|could not read Username|Repository not found|returned error: 40[134]/i, "No access to the repository", "Check the address. A private repository needs an access token that is still valid and may read its contents.", "settings"],
   [/Could not resolve host|unable to access/i, "The Git server was not reachable", "Usually temporary: deploy again. Otherwise check the repository address and the server's internet connection."],
+  [/The app is not at the top of the repository\. (.+)/, "The app is in a folder of the repository", "$1", "settings"],
+  [/Could not tell how to build this: (.+)/, "The kind of project was not recognised", "This panel found $1", "settings"],
   [/The proxy did not accept/, "The proxy refused the new address", "Check the Domains page of the app, and its own proxy rules in Settings.", "settings"],
   [/HTTP status (\d+) at/, "The app answers with an error (status $1)", "The app runs, but its health check page fails. The app output usually says why. If the page is not meant to answer, change the health check path.", "settings"],
   [/Health check did not pass: (?:ECONNREFUSED|no answer)/, "Nothing answers on the app's port", "The app must listen on 0.0.0.0 and on the port from Settings (it gets it as PORT). If it only starts slowly, raise the start-up time.", "settings"],

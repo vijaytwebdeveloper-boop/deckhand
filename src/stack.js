@@ -1,10 +1,11 @@
 // Apps made of several containers: a Docker Compose file from the repository.
 import fs from "node:fs";
 import path from "node:path";
-import { dataDir } from "./db.js";
+import { dataDir, get } from "./db.js";
 import { composeConfig, docker, dockerPipe, exec } from "./exec.js";
 import { dotenv } from "./env.js";
-import { UserError, sha256 } from "./util.js";
+import { serviceContainer } from "./proxy.js";
+import { UserError, advancedOf, parseDomains, parseServiceDomains, sha256, token } from "./util.js";
 
 export const HELPER = "caddy:2-alpine";
 // On the server itself, because Docker mounts files from there and not from inside the panel.
@@ -13,7 +14,7 @@ const NET = "deckhand_public";
 export const project = (app) => `dh-${app.name}`;
 const fileOf = (app, id) => path.join(dataDir, "stacks", String(app.id), `${id}.json`);
 export const stackId = (image) => Number(/^stack:(\d+)$/.exec(image ?? "")?.[1]) || null;
-const FILES = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"];
+export const FILES = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"];
 
 // Everything else could reach the server or other apps, or is not understood. Members may deploy, but must not become root on the server.
 const SERVICE = new Set(["annotations", "attach", "build", "cap_drop", "command", "configs", "container_name", "cpu_count", "cpu_percent", "cpu_shares", "cpus", "cpuset", "depends_on", "deploy", "develop", "dns", "dns_search",
@@ -22,6 +23,31 @@ const SERVICE = new Set(["annotations", "attach", "build", "cap_drop", "command"
 const BUILD = new Set(["additional_contexts", "args", "cache_from", "context", "dockerfile", "dockerfile_inline", "labels", "network", "no_cache", "platforms", "pull", "secrets", "shm_size", "tags", "target", "ulimits"]);
 const empty = (v) => v == null || v === false || v === "" || (typeof v === "object" && !Object.keys(v).length);
 const no = (m) => { throw new UserError(m); };
+/** The one security option that only takes rights away. The others can switch protection off. */
+const onlyTighter = (list) => Array.isArray(list) && list.every((o) => /^no-new-privileges([:=]true)?$/.test(o));
+
+const uses = (text) => [...text.replace(/^\s*#.*$/gm, "").matchAll(/(?<!\$)\$\{([A-Za-z_]\w*)(?:(:?[?-])([^}]*))?/g)].map(([, name, sign = "", rest = ""]) => ({ name, sign, rest }));
+/** Names the Compose file refuses to start without: ${NAME:?message}. */
+export const required = (text) => [...new Set(uses(text).filter((u) => u.sign.endsWith("?")).map((u) => u.name))];
+export const mentioned = (text) => uses(text).map((u) => u.name);
+const OWN_DATABASE = /^(DB|DATABASE|POSTGRES|PG|MYSQL|MARIADB|MONGO|REDIS)(_\w+)?_(PASSWORD|PASS)$|^(PGPASSWORD|MYSQL_PWD)$/, OWN_SECRET = /^((JWT|SESSION|COOKIE|AUTH|NEXTAUTH|BETTER_AUTH|APP)_SECRET|SECRET_KEY(_BASE)?)$/;
+const ADDRESS = /^((APP|SITE|WEB|WEBSITE|PUBLIC|BASE|FRONTEND|CLIENT)_(ORIGIN|URL)|NEXTAUTH_URL|BETTER_AUTH_URL)$/;
+/**
+ * Values the panel can know for a new app: passwords only its own containers use, and its address. Everything else, like the key of a
+ * payment service, only its owner knows: a made-up one would look right and fail later.
+ */
+export function firstValues(text, has, domains) {
+  const domain = parseDomains(domains)[0], url = domain && (domain.startsWith("http://") ? domain : `https://${domain}`), out = {};
+  const database = /["']?image["']?\s*:\s*["']?[\w./-]*(postgres|postgis|pgvector|mysql|mariadb|mongo|redis|valkey)/i.test(text);
+  for (const name of required(text)) {
+    if (has[name]) continue;
+    if ((OWN_DATABASE.test(name) && database) || OWN_SECRET.test(name)) out[name] = token(24).replace(/[-_]/g, "x");
+    else if (ADDRESS.test(name) && url) out[name] = url;
+  }
+  // Browsers do not send such a cookie back without https, so nobody could sign in.
+  if (url?.startsWith("http://") && has.COOKIE_SECURE === undefined && uses(text).some((u) => u.name === "COOKIE_SECURE" && u.sign === ":-" && u.rest === "true")) out.COOKIE_SECURE = "false";
+  return out;
+}
 
 /** spec: the output of "docker compose config". root: the checkout. Returns the file to run and what was changed. */
 export function rewrite(spec, { app, id, root, host }) {
@@ -65,7 +91,7 @@ export function rewrite(spec, { app, id, root, host }) {
 
   const out = {}, builds = {}, made = [];
   for (const [n, s] of Object.entries(services)) {
-    for (const [k, v] of Object.entries(s)) if (!SERVICE.has(k) && !empty(v)) no(`Service ${n} uses "${k}", which is not allowed: it could give the app control of the server`);
+    for (const [k, v] of Object.entries(s)) if (!SERVICE.has(k) && !empty(v) && !(k === "security_opt" && onlyTighter(v))) no(`Service ${n} uses "${k}", which is not allowed: it could give the app control of the server`);
     if (s.network_mode && !/^(none|bridge|service:[\w.-]+)$/.test(s.network_mode)) no(`Service ${n} uses network_mode ${s.network_mode}, which is not allowed`);
     if (s.scale > 20) no(`Service ${n}: at most 20 copies`);
     if (empty(s.sysctls) === false && Object.keys(s.sysctls).some((k) => !/^(net\.|kernel\.(shm|msg|sem))/.test(k))) no(`Service ${n} changes system settings that are not allowed`);
@@ -117,7 +143,7 @@ export function rewrite(spec, { app, id, root, host }) {
   const top = { name: project(app), networks, volumes };
   const moved = (list) => Object.fromEntries(Object.entries(list).map(([k, v]) => [k, v.file ? { ...v, file: onHost(v.file) } : v]));
   return {
-    main, port, notes, made, builds: Object.keys(builds).length ? { ...top, services: builds, secrets } : null,
+    main, port, notes, made, offers: Object.fromEntries(names.map((n) => [n, targets(services[n])])), builds: Object.keys(builds).length ? { ...top, services: builds, secrets } : null,
     file: { ...top, services: out, configs: moved(configs), secrets: moved(secrets) },
   };
 }
@@ -125,7 +151,7 @@ export function rewrite(spec, { app, id, root, host }) {
 const compose = (app, file, args, o) => docker(["compose", "--project-name", project(app), ...(file ? ["--file", file] : []), "--progress", "plain", ...args], o);
 
 /** Reads the Compose file, builds and pulls its images, and puts the files it mounts on the server. */
-export async function prepareStack(app, d, src, env, { log, raw, signal }) {
+export async function prepareStack(app, d, src, env, { log, raw, signal, complete }) {
   const root = fs.realpathSync(src), dir = path.join(root, app.base_dir);
   const name = app.compose_file || FILES.find((f) => fs.existsSync(path.join(dir, f))) || no(`No ${FILES.join(", ")} found${app.base_dir ? ` in ${app.base_dir}` : ""}`);
   const file = path.join(dir, name);
@@ -134,6 +160,8 @@ export async function prepareStack(app, d, src, env, { log, raw, signal }) {
   fs.rmSync(path.join(root, ".git"), { recursive: true, force: true });
   // Used for ${NAME} in the file and by services with "env_file: .env".
   const dot = path.join(path.dirname(file), ".env"), given = fs.lstatSync(dot, { throwIfNoEntry: false })?.isFile() ? fs.readFileSync(dot, "utf8") : "";
+  const text = fs.readFileSync(file, "utf8"), set = Object.fromEntries([...given.matchAll(/^\s*(?:export\s+)?(\w+)\s*=\s*(\S.*)$/gm)].map((m) => [m[1], m[2]]));
+  Object.assign(env.run, complete?.(text, { ...set, ...env.run }));
   fs.rmSync(dot, { force: true });
   fs.writeFileSync(dot, `${given}\n${dotenv(env.run)}`, { mode: 0o600 });
 
@@ -152,7 +180,7 @@ export async function prepareStack(app, d, src, env, { log, raw, signal }) {
   }
   const mine = fileOf(app, d.id);
   fs.mkdirSync(path.dirname(mine), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(mine, JSON.stringify({ ...plan.file, "x-deckhand": { main: plan.main, port: plan.port, images: plan.made } }), { mode: 0o600 });
+  fs.writeFileSync(mine, JSON.stringify({ ...plan.file, "x-deckhand": { main: plan.main, port: plan.port, images: plan.made, offers: plan.offers } }), { mode: 0o600 });
   log("Pulling images");
   await compose(app, mine, ["pull", "--quiet", "--ignore-buildable", "--policy", "missing"], { onOutput: raw, signal, timeout: 30 * 60_000 });
   if (JSON.stringify(plan.file).includes(host)) {
@@ -168,10 +196,42 @@ export function stackInfo(app, image) {
   const { main, port } = readStack(app, stackId(image))["x-deckhand"];
   return { container: `${project(app)}-${main}-1`, port };
 }
-export const stackUp = (app, image, o) => compose(app, fileOf(app, stackId(image)), ["up", "--detach", "--no-build", "--remove-orphans"], { timeout: 10 * 60_000, ...o });
-export const stackStop = (app) => compose(app, null, ["stop", "--timeout", "30"], { timeout: 5 * 60_000 });
-export const stackDown = (app, withData) => compose(app, null, ["down", "--remove-orphans", "--timeout", "30", ...(withData ? ["--volumes"] : [])], { timeout: 5 * 60_000 });
+/** The services of the running version that can get a domain, with the port each one names in the Compose file, if it does. */
+export function stackServices(app) {
+  const image = app.type === "compose" && app.container && get("SELECT image FROM deployment WHERE app_id = ? AND status = 'live' AND image LIKE 'stack:%' ORDER BY id DESC LIMIT 1", app.id)?.image;
+  if (!image) return [];
+  let file;
+  try { file = readStack(app, stackId(image)); } catch { return []; }
+  const { main, port, offers = {} } = file["x-deckhand"];
+  return Object.keys(file.services).filter((n) => !file.services[n].network_mode).map((name) => ({ name, main: name === main, port: name === main ? port : offers[name]?.[0] ?? null })).sort((a, b) => b.main - a.main);
+}
+export const stackUp = (app, image, o) => compose(app, fileOf(app, stackId(image)), ["up", "--detach", "--no-build", "--remove-orphans", ...(advancedOf(app).stop_seconds === 30 ? [] : ["--timeout", String(advancedOf(app).stop_seconds)])], { timeout: 10 * 60_000, ...o });
+/**
+ * Lets the proxy reach the other services that have a domain. Not written in the Compose file: Docker Compose would also announce
+ * the plain service name on the shared network, and then "backend" of one app could answer for another app.
+ * With "join_apps" every service of the given version is connected, so that a backend can use a database that is its own app.
+ */
+export async function connectServices(app, image) {
+  const { services = {} } = app.join_apps && image ? readStack(app, stackId(image)) : {};
+  const joined = Object.keys(services).filter((n) => !services[n].network_mode && !(NET in (services[n].networks ?? {})));
+  for (const service of new Set([...joined, ...parseServiceDomains(app.service_domains).map((r) => r.service)])) {
+    await docker(["network", "connect", "deckhand", serviceContainer(app, service)], { timeout: 30_000 }).catch((e) => {
+      if (/already exists in network/.test(e.message)) return;
+      if (/No such container/i.test(e.message)) no(`The running app has no service ${service}. Check its name; a new service must be deployed before it gets a domain.`);
+      throw e;
+    });
+  }
+}
+export const stackStop = (app) => compose(app, null, ["stop", "--timeout", String(advancedOf(app).stop_seconds)], { timeout: 5 * 60_000 });
+export const stackDown = (app, withData) => compose(app, null, ["down", "--remove-orphans", "--timeout", String(advancedOf(app).stop_seconds), ...(withData ? ["--volumes"] : [])], { timeout: 5 * 60_000 });
 export const stackLogs = (app, lines, o) => compose(app, null, ["logs", "--no-color", "--timestamps", "--tail", String(lines)], { merge: true, timeout: 15_000, ...o });
+
+/** The version that runs now. */
+export const liveStack = (app) => get("SELECT image FROM deployment WHERE app_id = ? AND status = 'live' AND image LIKE 'stack:%' ORDER BY id DESC LIMIT 1", app.id)?.image;
+/** Its services and volumes, or null before the first deployment. */
+export const stackFile = (app) => { try { return readStack(app, stackId(liveStack(app))); } catch { return null; } };
+export const stackContainers = async (app) => (await docker(["ps", "--all", "--filter", `label=deckhand.stack=${app.id}`, "--format", '{{.Names}}|{{.State}}|{{.Label "com.docker.compose.service"}}'], { timeout: 30_000 }))
+  .split("\n").filter(Boolean).map((l) => { const [name, state, service] = l.split("|"); return { name, state, service }; });
 
 /** Files and images of a version that is not kept any more. */
 export async function forgetStack(app, id) {

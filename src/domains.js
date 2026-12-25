@@ -4,7 +4,8 @@ import { Resolver } from "node:dns/promises";
 import tls from "node:tls";
 import { get } from "./db.js";
 import { appsDomain } from "./proxy.js";
-import { bareHost, parseDomains } from "./util.js";
+import { stackServices } from "./stack.js";
+import { bareHost, parseDomains, parseServiceDomains } from "./util.js";
 
 // Public name servers first: they see a new record earlier than the server's own, which may remember that there was none.
 const open = new Resolver({ timeout: 2500, tries: 1 }), own = new Resolver({ timeout: 2500, tries: 1 });
@@ -86,5 +87,6 @@ async function check(domain, ip, server) {
 export async function domainStatus(app) {
   const ip = await addressOf(app.server_id), base = app.server_id ? "" : appsDomain();
   const free = base && base.replace(/^(http:\/\/)?/, (s) => `${s}${app.name}.`), mine = parseDomains(app.domains);
-  return { ip, free: free && !mine.some((d) => bareHost(d) === bareHost(free)) ? free : null, domains: await Promise.all(mine.map((d) => check(d, ip, app.server_id))) };
+  return { ip, stack: stackServices(app), free: free && !mine.some((d) => bareHost(d) === bareHost(free)) ? free : null, domains: await Promise.all(mine.map((d) => check(d, ip, app.server_id))),
+    services: await Promise.all(parseServiceDomains(app.service_domains).map(async (r) => ({ ...await check(r.domain, ip, app.server_id), target: `${r.service}:${r.port}` }))) };
 }

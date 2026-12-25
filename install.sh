@@ -60,7 +60,7 @@ fi
 umask 077
 value() { [ ! -f .env ] || sed -n "s/^$1=//p" .env | tail -1; }
 random() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
-secret=$(value SECRET_KEY); code=$(value SETUP_CODE); domain=${1-$(value PANEL_DOMAIN)}; apps=$(value APPS_DOMAIN)
+secret=$(value SECRET_KEY); code=$(value SETUP_CODE); domain=${1-$(value PANEL_DOMAIN)}; apps=$(value APPS_DOMAIN); proxy=$(value PROXY_IMAGE)
 if [ "$domain" = auto ]; then
   ip=$(curl -4fsS -m 10 https://api.ipify.org || curl -4fsS -m 10 https://ifconfig.me/ip || true)
   [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "could not find this server's public IP address. Give a domain instead: sudo bash install.sh panel.example.com"
@@ -81,6 +81,7 @@ SECRET_KEY=${secret:-$(random 32)}
 SETUP_CODE=${code:-$(random 12)}
 PANEL_DOMAIN=$domain
 APPS_DOMAIN=$apps
+${proxy:+PROXY_IMAGE=$proxy}
 ENV
 mv .env.new .env
 

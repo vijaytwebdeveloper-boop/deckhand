@@ -29,6 +29,10 @@ test("files from the repository are mounted, data folders become volumes", () =>
   assert.equal(v[1].type, "volume"); assert.equal(v[2].type, "volume"); assert.notEqual(v[1].source, v[2].source);
   assert.equal(p.file.volumes.v.name, "dh-shop_v"); assert.equal(p.file.volumes[v[2].source].name, `dh-shop_${v[2].source}`);
 });
+test("no-new-privileges only takes rights away, so it stays", () => {
+  for (const o of ["no-new-privileges:true", "no-new-privileges"]) assert.deepEqual(go({ web: { ...web, security_opt: [o] } }).file.services.web.security_opt, [o]);
+  for (const list of [["no-new-privileges:false"], ["no-new-privileges:true", "seccomp:unconfined"], ["apparmor:unconfined"], ["label:disable"]]) assert.throws(() => go({ web: { ...web, security_opt: list } }), /security_opt/);
+});
 test("builds get their own image names", () => {
   const p = go({ web: { ports: web.ports, build: { context: root, dockerfile: "Dockerfile", tags: ["deckhand/crm:1"] } } });
   assert.deepEqual(p.made, ["deckhand/shop-web:9"]); assert.equal(p.builds.services.web.build.tags, undefined); assert.equal(p.file.services.web.build, undefined); assert.equal(p.file.services.web.pull_policy, "never");
@@ -44,3 +48,14 @@ test("nothing that would give control of the server or of other apps", () => {
   const p = go({ web: { ...web, networks: { proxy: null } } }, { networks: { proxy: { external: true, name: "deckhand" } } }); assert.deepEqual(Object.keys(p.file.services.web.networks), ["default", "deckhand_public"]);
 });
 test("values for Docker Compose", () => assert.equal(dotenv({ A: "x $B \"q\" #", C: "it's $5\nb" }), `A='x $B "q" #'\nC="it's \\$5\\nb"\n`));
+
+test("a new app gets the values the panel can know", async () => {
+  const { firstValues, required } = await import("../src/stack.js");
+  const text = 'services:\n  # ${OLD:?x}\n  db: { image: postgres:17, environment: { P: "${DB_PASSWORD:?Set it}" } }\n  api:\n    environment: [ "O=${APP_ORIGIN:?e.g. https://x}", "K=${STRIPE_KEY:?}", "C=${COOKIE_SECURE:-true}", "J=${JWT_SECRET?}", "N=$${NOT_ME:?}", "D=${WEB_PORT:-80}" ]';
+  assert.deepEqual(required(text), ["DB_PASSWORD", "APP_ORIGIN", "STRIPE_KEY", "JWT_SECRET"]);
+  const v = firstValues(text, {}, "http://a.test, b.test");
+  assert.deepEqual(Object.keys(v), ["DB_PASSWORD", "APP_ORIGIN", "JWT_SECRET", "COOKIE_SECURE"]); assert.match(v.DB_PASSWORD, /^[A-Za-z0-9]{32}$/); assert.notEqual(v.DB_PASSWORD, v.JWT_SECRET);
+  assert.equal(v.APP_ORIGIN, "http://a.test"); assert.equal(v.COOKIE_SECURE, "false");
+  assert.deepEqual(firstValues(text, { DB_PASSWORD: "mine", APP_ORIGIN: "", JWT_SECRET: "x" }, "b.test"), { APP_ORIGIN: "https://b.test" });
+  assert.deepEqual(firstValues("image: node\n${DB_PASSWORD:?}", {}, ""), {}, "the password of a database elsewhere is not made up");
+});

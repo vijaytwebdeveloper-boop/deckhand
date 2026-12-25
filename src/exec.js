@@ -30,7 +30,7 @@ export function exec(cmd, args, { env, cwd, onOutput, signal, timeout = 60_000, 
     signal?.addEventListener("abort", onAbort, { once: true });
     const read = (stream, add) => {
       const decoder = new StringDecoder("utf8");
-      stream.on("data", (chunk) => { const s = decoder.write(chunk); add(s); onOutput?.(s); });
+      stream.on("data", (chunk) => { const s = decoder.write(chunk); add(s); onOutput?.(s, stream === child.stdout ? "out" : "err"); });
     };
     // Only the end is kept, so a chatty build cannot fill the memory.
     read(child.stdout, (s) => { out = (out + s).slice(-2_000_000); });

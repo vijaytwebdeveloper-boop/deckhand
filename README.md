@@ -46,8 +46,11 @@ Integrations > Sources > New source. The button there opens GitHub's page for a 
 the token. From then on you pick repositories and branches from a list, private ones too. GitLab and Gitea / Forgejo work the same way.
 
 A source is a token, not a GitHub App as in Coolify: it needs no public address, but it expires on the date chosen at GitHub. The panel warns 14 days
-before. For deployment on push, press "Set up on GitHub" on the app's Auto deploy page; the token then also needs Webhooks: Read and write.
-Or add the webhook shown there by hand.
+before.
+
+An app with a source or an access token is deployed after every push to its branch: Deckhand asks for the newest commit once a minute, so nothing has
+to be set up. Public repositories without a login are left alone, as they may belong to somebody else. For a deployment within seconds add a webhook:
+with a GitHub source it is added by itself when the token has Webhooks: Read and write, otherwise press "Set up on GitHub" on the app's Webhooks page, or add the one shown there by hand.
 
 ## Example: a Next.js app that keeps its data in a folder
 
@@ -64,6 +67,15 @@ New app > Git repository:
 
 **Do not leave out the persistent folder** when an app stores its database (SQLite, PGlite) or uploads on disk: without it every deployment starts empty.
 Pick a health check page that uses the database. A `/` that only redirects also answers when the database is broken.
+
+## Interface
+
+The look follows Coolify's: a sidebar in sections, cards, and a light theme (dark is one click away). Ctrl K, or ⌘K, searches apps and pages from anywhere.
+The pencil next to the name of an app changes the name that is shown everywhere. The name it was made with stays in its containers, volumes, first address and as host name for other apps, so nothing restarts and no data moves.
+Inside an app its name at the top is a menu: choose another app and the same tab opens there.
+The dashboard shows the apps as a list or as a **canvas**. In the list, drag a card to put the apps in another order; with a finger or the arrow keys use its dotted handle. In the canvas, drag cards where you want them, scroll or drag the empty area to look around, Ctrl + wheel to zoom,
+arrow keys to move the selected card. The arrangement is the same for all users; viewers cannot change it. It all runs in the browser: the panel stores two numbers per app.
+`public/geist.woff2` is the font Geist Sans, Copyright The Geist Project Authors, under the SIL Open Font License 1.1.
 
 ## How a deployment works
 
@@ -103,7 +115,11 @@ Variables are given to a generated build as a secret file. Your own Dockerfile g
 
 - PostgreSQL and MySQL/MariaDB images are dumped with their own tools while they run. Only the one database named in the variables is copied.
 - Everything else is a copy of the persistent folders. The app is frozen during the copy, so its files fit together; visitors wait that long.
+- A Compose app gives one file (`.stack.tar`): a dump of every PostgreSQL, MySQL and MariaDB service, and a copy of all other named volumes. Only the
+  services that use these volumes are frozen. Volumes an image makes for itself, without a name in the Compose file, are left out. For a restore all
+  services except the databases are stopped. A database that runs as its own app is backed up there.
 - Connect S3-compatible storage under Integrations > Backup storage. Without it, backups are lost together with the server. 5 GB per file at most.
+- Tables that were created after the backup stay in a database after a restore; everything the backup knows is put back.
 - A restore first saves the present data as another backup. Folders are replaced completely, with the app stopped.
 - Backup files are not encrypted. Try a restore once before you rely on it.
 
@@ -113,15 +129,30 @@ Variables are given to a generated build as a secret file. Your own Dockerfile g
 
 ## Docker Compose
 
+A new Git app whose repository has a Compose file and nothing else to build becomes a Compose app by itself.
+
 New app > Docker Compose runs a repository's `compose.yaml` or `docker-compose.yml`. One service gets the domain: the one with a matching or the only published
 port, or the one named in Settings. The app's variables fill `${NAME}` in the file and `env_file: .env`.
 
 - `ports` are not opened on the server and `container_name` is left out, so several apps never collide.
+- More services can have their own domain, for example a backend that the browser calls: Settings > Domains of other services, one per line,
+  like `api.example.com backend:5000`. The Domains tab does the same: choose the service under "Leads to". Password protection and the upload limit count for them too.
+- Settings > "Let all services reach my other apps" lets a backend use a database that runs as its own app, by that app's name.
 - Files of the repository can be mounted. Folders that do not exist there, like `./data`, become volumes and survive deployments.
 - Refused, because they give control of the server or of other apps: `privileged`, `cap_add`, devices, host networking, the server's own folders,
   `docker.sock`, external volumes, and options Deckhand does not know.
 - Containers are replaced in place, so a deployment has a short pause. If the new version fails, the previous one is started again.
-- Backups do not cover Compose apps yet.
+
+## Deploy webhook
+
+App > Webhooks shows an address that deploys the app when it is called with POST, for CI jobs and scripts: `curl -X POST "https://panel.example.com/hooks/deploy/1/…"`.
+It holds a key of its own that can do nothing else. `?fresh=1` builds without the cache. It also works for Docker images and when automatic deployment is off.
+
+## Advanced
+
+Each app has an Advanced tab. **Build and deploy:** build without cache, `SOURCE_COMMIT`, automatic deployment, stopping an outdated build when a newer push arrives, submodules,
+Git LFS and the whole history. **Container:** time to stop, time for open connections after the switch, and how many crashes within ten minutes stop the app for good.
+**Proxy:** see below. Not offered, unlike Coolify: own container names (apps reach each other by app name), log drains and GPUs.
 
 ## More servers
 
@@ -130,12 +161,36 @@ SSH, with a proxy of its own on that server; point the app's domain to it. An ap
 
 ## Domains
 
-App > Domains connects a domain: enter it, add the DNS record shown there, and the page follows along until DNS points to the server and the HTTPS certificate is there.
+**Domains** in the sidebar lists the domains of all apps with their state. App > Domains connects a domain: enter it, add the DNS record shown there, and the page follows along until DNS points to the server and the HTTPS certificate is there.
 It names your DNS provider when it knows it, and says what is wrong when a domain leads elsewhere. The first domain is the main one; the others can be sent to it.
 DNS is asked at 1.1.1.1 and 8.8.8.8. Without an `sslip.io` address in `.env`, the server's public IP address comes from api.ipify.org.
 If another web server holds ports 80 and 443, it has to pass each domain on to Deckhand's proxy.
 
+## Analytics
+
+Every app has an Analytics tab: requests, visitors, bandwidth, errors, response time, status codes and paths, for 24 hours, 7 or 30 days. Once a minute the panel
+counts the proxy's log and stores sums per hour. Addresses are hashed before they are logged, and the part of an address after `?` is never logged.
+Behind Cloudflare its servers are counted as the visitors. Settings can also pass a Google Analytics ID to the app as a variable; the app's code must load Google's script with it.
+
+## Values a Compose file asks for
+
+A Compose file can refuse to start without a value: `${DB_PASSWORD:?…}`. On the first deployment the panel fills in what it can know: passwords of the databases in the same file, secrets
+like `JWT_SECRET` (both made up at random), and the app's own address like `APP_ORIGIN`. They appear under Variables and can be changed there. Keys of other services are never made up;
+the names that are still missing are listed under Variables.
+A shared variable of the same name is the default: it is used for every name the Compose file or `.env.example` mentions and that the app does not set itself. Once an app has run, nothing is filled in any more.
+
+## Google Analytics
+
+Google Analytics in the sidebar connects one Google account with the key of a service account; the page explains each step. From then on every new app with a domain gets a
+property of its own, and the proxy adds Google's tag to its pages, whatever they are written in. App > Analytics switches it off and on and shares the property with a client's e-mail
+address, who then sees only this app. Deckhand never deletes anything at Google.
+
+The standard proxy cannot change pages. Run `sudo bash analytics.sh` once on the server: it builds Caddy with the module `replace-response` and starts it in place of the old one.
+Works for apps on the panel's own server. An app that already has a measurement ID in Settings loads the tag with its own code and is left alone.
+
 ## Monitoring
+
+Below the charts every container of the server is listed with its memory, CPU and disk use. This is only read while the page is open.
 
 Monitoring shows CPU, memory, disk and load of the server you choose, from the last 30 minutes to 30 days. There is no agent to install: once a minute the panel reads
 `/proc`, on other servers over the SSH connection it already has, and writes one line to its database. That is about 3 MB of disk per server for 30 days.
@@ -147,7 +202,7 @@ There are no separate teams: a member works with every app.
 
 ## Proxy
 
-Per app, in Settings: password protection, largest upload, and own Caddyfile rules (admins only). A rule that Caddy refuses is not
+Per app, under Advanced: compression, search engines, password protection, largest upload, and own Caddyfile rules (admins only). A rule that Caddy refuses is not
 used. The Proxy page shows state, log and configuration, and restarts it.
 
 ## Notifications
@@ -163,11 +218,10 @@ itself, a backup or scheduled command fails, Docker stops or the disk is over 90
 
 ## Not included yet
 
-Coolify's service catalogue, preview deployments for pull requests, private image registries, an interactive web terminal, separate teams,
-and backups of Compose apps. If you need those now, use Coolify itself.
+Coolify's service catalogue, preview deployments for pull requests, private image registries, an interactive web terminal and separate teams. If you need those now, use Coolify itself.
 
 ## Code
 
-`src/deploy.js` queue, build, rollout, recovery · `src/buildplan.js`, `src/languages.js` build detection · `src/stack.js` Docker Compose · `src/servers.js`, `src/where.js` other servers · `src/users.js` · `src/env.js` variables · `src/proxy.js` Caddy · `src/metrics.js` monitoring · `src/domains.js` DNS and certificate checks · `src/sources.js` GitHub, GitLab, Gitea · `src/jobs.js` backups and commands · `src/s3.js` · `src/cron.js` ·
+`src/deploy.js` queue, build, rollout, recovery · `src/buildplan.js`, `src/languages.js` build detection · `src/stack.js` Docker Compose · `src/servers.js`, `src/where.js` other servers · `src/users.js` · `src/env.js` variables · `src/proxy.js` Caddy · `src/metrics.js` monitoring · `src/traffic.js` analytics · `src/domains.js` DNS and certificate checks · `src/sources.js` GitHub, GitLab, Gitea · `src/jobs.js` backups and commands · `src/s3.js` · `src/cron.js` ·
 `src/notify.js` messages · `src/diagnose.js` error causes · `src/live.js`, `src/watch.js` live updates · `src/server.js` API, sign-in, webhook ·
 `public/` interface · `test/fake/` the pretend Docker

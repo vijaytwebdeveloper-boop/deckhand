@@ -41,3 +41,11 @@ test("a long time is summed up in few points", async () => {
   assert.ok(points.length >= 119 && points.length <= 121); assert.equal(Math.round(points[5].cpu), 20); assert.equal(points[5].peak, 30); assert.equal(points[5].memory, 50); assert.equal(points[5].disk, 20);
   assert.equal((await call("/api/metrics/3?minutes=30")).points.length, 29);
 });
+
+test("containers are listed with their memory and disk, the biggest first", async () => {
+  const { containers: c } = await call("/api/containers/0");
+  assert.deepEqual(c.map((x) => x.name), ["big", "dh-a-1", "old"]);
+  assert.equal(c[0].memory, 1.5 * 1024 ** 3); assert.equal(c[0].cpu, 12); assert.equal(c[0].disk, 54.4e6); assert.equal(c[0].image, 609.6e6);
+  assert.equal(c[1].memory, 41.5 * 1024 ** 2); assert.equal(c[2].running, false); assert.equal(c[2].memory, null);
+  assert.equal((await call("/api/containers/99")).status, 404);
+});

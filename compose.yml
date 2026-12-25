@@ -24,7 +24,8 @@ services:
       driver: json-file
       options: { max-size: 10m, max-file: "3" }
   proxy:
-    image: caddy:2-alpine
+    # analytics.sh sets another one, which can add the Google Analytics tag to pages.
+    image: ${PROXY_IMAGE:-caddy:2-alpine}
     container_name: deckhand-proxy
     restart: unless-stopped
     environment:

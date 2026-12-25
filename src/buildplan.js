@@ -30,7 +30,19 @@ export function plan(dir, { name = "app", dockerfile = "", port, mounts = [], bu
     if (!has(dir, site)) throw new UserError(`The output folder ${site} was not found in the repository`);
     return made("static site", `# syntax=docker/dockerfile:1\nFROM caddy:2-alpine\nCOPY ${JSON.stringify([site, "/srv"])}\n${staticServer(port, false)}`);
   }
-  throw new UserError("Could not tell how to build this: no Dockerfile, package.json, requirements.txt, go.mod, composer.json or index.html found. Add a Dockerfile, or set the folder the app is in.");
+  throw new UserError(unknown(dir));
+}
+
+export const SIGNS = ["Dockerfile", "package.json", "composer.json", "index.php", "requirements.txt", "pyproject.toml", "manage.py", "go.mod", "index.html"];
+/** Says what is there instead, and in which folder an app was found. */
+function unknown(dir) {
+  const inside = (d) => { try { return fs.readdirSync(path.join(dir, d), { withFileTypes: true }).filter((e) => !e.name.startsWith(".") && !["node_modules", "vendor"].includes(e.name)); } catch { return []; } };
+  const folders = (d) => inside(d).filter((e) => e.isDirectory()).map((e) => (d ? `${d}/${e.name}` : e.name));
+  const first = folders(""), apps = [...first, ...first.flatMap(folders)].flatMap((d) => { const sign = SIGNS.find((f) => has(dir, `${d}/${f}`)); return sign ? [`${d} (${sign})`] : []; });
+  if (apps.length) return `The app is not at the top of the repository. Found in: ${apps.slice(0, 5).join(", ")}. Enter that folder in Settings under Folder.`;
+  const names = inside("").map((e) => (e.isDirectory() ? `${e.name}/` : e.name)), shown = names.slice(0, 25).join(", ");
+  if (has(dir, "docker-compose.yml") || has(dir, "docker-compose.yaml") || has(dir, "compose.yaml") || has(dir, "compose.yml")) return "This repository has a Docker Compose file. Create the app again as Docker Compose.";
+  return `Could not tell how to build this: no Dockerfile, package.json, requirements.txt, go.mod, composer.json, index.php or index.html found. ${names.length ? `The repository has: ${shown}${names.length > 25 ? ` and ${names.length - 25} more` : ""}` : "The branch is empty"}. Add a Dockerfile, or check the branch.`;
 }
 
 /** Names listed in the repository's example file: the panel points out the ones that are not set. */

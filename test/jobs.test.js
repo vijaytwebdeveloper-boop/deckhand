@@ -101,6 +101,31 @@ test("folders: frozen while copied, stopped while restored, no false alarm, comm
   assert.equal(bad.status, "failed"); assert.match(bad.output, /no such command\s+Exit code 3/);
 });
 
+test("Docker Compose: database and volumes in one file, and back", async () => {
+  const fake = JSON.stringify({ version: 1 }), v = (source) => [{ type: "volume", source, target: "/d" }], repo = path.join(home, "repos", "duo");
+  const compose = (more = {}) => { fs.writeFileSync(path.join(repo, "compose.yaml"), JSON.stringify({ services: { web: { image: "a", ports: [{ target: APP_PORT + 50 }], volumes: v("uploads"), environment: { FAKE: fake } }, db: { image: "postgres:15", volumes: v("pg"), environment: { PORT: String(APP_PORT + 51), FAKE: fake } }, ...more }, volumes: { uploads: {}, pg: {} } })); push("duo", { version: 1, n: Math.random() }); };
+  push("duo", { version: 1 }); compose();
+  const { id, d } = await create({ name: "duo", type: "compose", service: "web", port: APP_PORT + 50 });
+  assert.equal(d.status, "live", d.log); assert.match((await call(`/api/apps/${id}/jobs`)).backup, /PostgreSQL dump of db\. Copy of the volume uploads$/);
+  const rows = path.join(home, "volumes", "dh-duo_pg", "rows"), photo = path.join(home, "volumes", "dh-duo_uploads", "photo");
+  fs.writeFileSync(rows, "first rows of the shop table"); fs.writeFileSync(photo, "good");
+  const live = await listen(), b = await ended(id, (await call(`/api/apps/${id}/backup`, {})).job);
+  assert.equal(b.status, "done", b.output); assert.match(b.file, /\.stack\.tar$/); assert.ok(!fs.existsSync(path.join(home, "paused")));
+  fs.writeFileSync(rows, "damaged rows of the shop table"); fs.writeFileSync(photo, "bad"); fs.writeFileSync(`${photo}2`, "x");
+  const r = await ended(id, (await call(`/api/jobs/${b.id}/restore`, { confirm: "duo" })).job);
+  assert.equal(r.status, "done", r.output);
+  assert.equal(fs.readFileSync(rows, "utf8"), "first rows of the shop table"); assert.equal(fs.readFileSync(photo, "utf8"), "good"); assert.ok(!fs.existsSync(`${photo}2`));
+  assert.ok(!live.got.some((e) => /by itself/.test(e.text))); live.stop();
+  // Damaged: found before anything changes.
+  const file = path.join(home, "data", "backups", String(id), b.file), bytes = fs.readFileSync(file);
+  fs.writeFileSync(file, bytes.subarray(0, 700)); fs.writeFileSync(photo, "now");
+  const bad = await ended(id, (await call(`/api/jobs/${b.id}/restore`, { confirm: "duo" })).job);
+  assert.equal(bad.status, "failed"); assert.match(bad.output, /damaged/); assert.equal(fs.readFileSync(photo, "utf8"), "now");
+  // A backup of a service that is gone has nowhere to go.
+  fs.writeFileSync(file, bytes); compose({ db: undefined }); assert.equal((await deploy(id)).status, "live");
+  const lost = await ended(id, (await call(`/api/jobs/${b.id}/restore`, { confirm: "duo" })).job); assert.match(lost.output, /no longer has a place for: db-db\.dump/); assert.equal(fs.readFileSync(photo, "utf8"), "now");
+});
+
 test("schedules run, keep only the newest, and skip stopped apps", async () => {
   for (const o of [{ kind: "backup", cron: "x" }, { kind: "command", name: "a", cron: "@daily" }, { kind: "backup", cron: "@daily", keep: 0.5 }]) assert.equal((await call(`/api/apps/${shop}/schedules`, o)).status, 400);
   const s = (await call(`/api/apps/${shop}/schedules`, { kind: "backup", cron: "0 3 * * *", keep: 2 })).id;

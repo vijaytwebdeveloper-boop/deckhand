@@ -66,3 +66,9 @@ test("Go and PHP", () => {
   assert.equal(p.kind, "PHP"); assert.match(p.content, /php:8\.2-apache[\s\S]*intl[\s\S]*Listen 81/);
   assert.equal(plan(repo({ "index.php": "" }), { port: 1 }).kind, "PHP");
 });
+test("an unknown repository: says what is there and where the app is", () => {
+  const d = repo({ "README.md": "", "home.php": "" }); assert.throws(() => plan(d, { port: 1 }), /The repository has: README\.md, home\.php|The repository has: home\.php, README\.md/);
+  fs.mkdirSync(path.join(d, "code/site"), { recursive: true }); fs.writeFileSync(path.join(d, "code/site/index.php"), "");
+  assert.throws(() => plan(d, { port: 1 }), /Found in: code\/site \(index\.php\)/);
+  assert.throws(() => plan(repo({}), { port: 1 }), /branch is empty/); assert.throws(() => plan(repo({ "compose.yml": "" }), { port: 1 }), /as Docker Compose/);
+});

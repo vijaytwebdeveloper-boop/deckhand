@@ -1,9 +1,10 @@
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 process.env.TEST_PANEL_PORT = "18481";
-const { boot, caddy, call, clean, containers, create, deploy, finished, home, push, signUp, visit } = await import("./fake/harness.js");
+const { until, boot, caddy, call, clean, containers, create, deploy, env, finished, home, push, signUp, visit } = await import("./fake/harness.js");
 let web;
 before(async () => { await boot(); await signUp(); push("web", { version: 1 }); web = (await create({ name: "web", domains: "web.test, www.web.test" })).id; });
 after(clean);
@@ -81,4 +82,69 @@ test("Docker Compose: start, bad version, rollback, delete", async () => {
   const old = (await call(`/api/apps/${id}`)).deployments.filter((x) => x.can_rollback).at(-1);
   assert.equal((await finished((await call(`/api/apps/${id}/rollback`, { deployment: old.id })).deployment)).status, "live"); assert.equal(running(), 1);
   assert.equal((await call(`/api/apps/${id}/delete`, { confirm: "shop" })).status, 200); assert.ok(!containers().includes("dh-shop-web-1")); assert.ok(!caddy().includes("shop.test"));
+});
+
+test("Docker Compose: a backend with its own domain", async () => {
+  const repo = path.join(home, "repos", "duo"), fake = (v) => JSON.stringify({ version: v });
+  push("duo", { version: 1 });
+  fs.writeFileSync(path.join(repo, "compose.yaml"), JSON.stringify({ services: { frontend: { image: "a", ports: [{ target: 20482 }], environment: { FAKE: fake(1) } }, backend: { image: "b", ports: [{ target: 20483 }], environment: { PORT: "20483", FAKE: fake(1) } } } }));
+  push("duo", { version: 1, n: 1 });
+  const { id, d } = await create({ name: "duo", type: "compose", service: "frontend", port: 20482, domains: "duo.test", service_domains: "API.duo.test backend:20483" });
+  assert.equal(d.status, "live", d.log); assert.match(d.log, /api\.duo\.test goes to backend, port 20483/);
+  const api = () => /\napi\.duo\.test \{[^}]*reverse_proxy dh-duo-backend-1:20483/.test(caddy());
+  assert.ok(caddy().includes("reverse_proxy dh-duo-frontend-1:20482")); assert.ok(api());
+  assert.ok(fs.readFileSync(path.join(home, "calls.log"), "utf8").includes('["network","connect","deckhand","dh-duo-backend-1"]'));
+  const a = await call(`/api/apps/${id}`), save = (o) => call(`/api/apps/${id}`, { ...a, ...o });
+  assert.match((await save({ service_domains: "x.duo.test nothing:1" })).error, /no service nothing/); assert.ok(api());
+  assert.match((await save({ service_domains: "duo.test backend:1" })).error, /listed twice/); assert.match((await save({ service_domains: "api.duo.test" })).error, /like api\.example\.com/);
+  assert.match((await call("/api/apps", { ...a, name: "thief", type: "git", domains: "api.duo.test", service_domains: "" })).error, /already used by duo/);
+  assert.equal((await call(`/api/apps/${id}/domains`)).services[0].target, "backend:20483");
+  assert.equal((await call(`/api/apps/${id}/domains`, { domains: "duo.test, www.duo.test" })).status, 200); assert.ok(api());
+  assert.equal((await save({ auth_user: "guest", auth_password: "p" })).status, 200); for (const n of ["duo", "api\\.duo"]) assert.match(caddy(), new RegExp(`\\n${n}\\.test \\{[^}]*guest \\$2a`));
+  assert.equal((await save({ service_domains: "" })).status, 200); assert.ok(!api());
+  // The same from the Domains tab, which knows the services and their ports.
+  const tab = (service_domains) => call(`/api/apps/${id}/domains`, { domains: "duo.test", service_domains });
+  assert.deepEqual((await call(`/api/apps/${id}/domains`)).stack, [{ name: "frontend", main: true, port: 20482 }, { name: "backend", main: false, port: 20483 }]);
+  assert.equal((await tab("api.duo.test backend:20483")).status, 200); assert.ok(api());
+  assert.equal((await tab("duo.test backend:1")).status, 400); assert.match((await tab("x.duo.test nothing:1")).error, /no service nothing/); assert.ok(api());
+  assert.equal((await tab("")).status, 200); assert.ok(!api());
+  // All services on the shared network, only when asked.
+  const calls = () => fs.readFileSync(path.join(home, "calls.log"), "utf8").split('["network","connect","deckhand","dh-duo-backend-1"]').length;
+  let n = calls(); assert.equal((await deploy(id)).status, "live"); assert.equal(calls(), n);
+  assert.equal((await save({ service_domains: "", join_apps: true })).status, 200); assert.equal((await call(`/api/apps/${id}`)).join_apps, 1);
+  n = calls(); assert.equal((await deploy(id)).status, "live"); assert.equal(calls(), n + 1);
+  await call(`/api/apps/${id}/delete`, { confirm: "duo" });
+});
+
+test("a Git app with only a Compose file becomes a Compose app", async () => {
+  const repo = path.join(home, "repos", "auto"), git = (...a) => execFileSync("git", ["-C", repo, ...a], { env, stdio: "pipe" });
+  push("auto", { version: 1 });
+  fs.rmSync(path.join(repo, "Dockerfile"));
+  for (const d of ["frontend", "server"]) { fs.mkdirSync(path.join(repo, d)); fs.writeFileSync(path.join(repo, d, "Dockerfile"), "FROM x\n"); }
+  const fake = JSON.stringify({ version: 1 });
+  fs.writeFileSync(path.join(repo, "docker-compose.yml"), JSON.stringify({ services: { frontend: { image: "a", ports: [{ target: 20484, published: "5003" }], environment: { FAKE: fake } }, backend: { image: "b", ports: [{ target: 20485, published: "4018" }] } } }));
+  git("add", "-A"); git("commit", "-qm", "compose");
+  const { id, d } = await create({ name: "auto", port: 3000, domains: "auto.test" });
+  assert.equal(d.status, "live", d.log); assert.match(d.log, /with Docker Compose from now on/);
+  const a = await call(`/api/apps/${id}`); assert.equal(a.type, "compose"); assert.equal(a.port, 20484);
+  assert.ok(caddy().includes("reverse_proxy dh-auto-frontend-1:20484")); assert.equal((await deploy(id)).status, "live");
+});
+
+test("Docker Compose: values the file asks for are filled in once", async () => {
+  const repo = path.join(home, "repos", "fill"), write = (n, more = "") => { push("fill", { version: n }); fs.writeFileSync(path.join(repo, "compose.yaml"), JSON.stringify({ services: { db: { image: "postgres:17", environment: { P: "${DB_PASSWORD:?x}" } }, web: { image: "a", ports: [{ target: 20484 }], environment: { O: `\${APP_ORIGIN:?x}${more}`, FAKE: JSON.stringify({ version: n }) } } } })); push("fill", { version: n, n }); };
+  await call("/api/shared", { items: [{ name: "HOST", value: "other" }, { name: "SMTP_HOST", value: "mail.test" }, { name: "MINE", value: "9" }, { name: "UNASKED", value: "secret" }] });
+  write(1, "${SMTP_HOST:-}${MINE:-}");
+  const { id, d } = await create({ name: "fill", type: "compose", service: "web", port: 20484, domains: "fill.test", env: "APP_ORIGIN=\nMINE=1" });
+  assert.equal(d.status, "live", d.log); assert.match(d.log, /APP_ORIGIN=https:\/\/fill\.test/);
+  const vars = async () => Object.fromEntries((await call(`/api/apps/${id}`)).env_items.map((i) => [i.name, i.value])), v = await vars();
+  assert.deepEqual(Object.keys(v).sort(), ["APP_ORIGIN", "DB_PASSWORD", "MINE", "SMTP_HOST"]); assert.equal(v.SMTP_HOST, "{{shared.SMTP_HOST}}"); assert.equal(v.MINE, "1", "the value of the app wins"); assert.match(v.DB_PASSWORD, /^\w{32}$/); assert.ok(!d.log.includes(v.DB_PASSWORD), "the password is not in the log");
+  assert.equal((await call(`/api/apps/${id}`)).pending, false);
+  assert.deepEqual((await call(`/api/apps/${id}/jobs`)).services.toSorted(), ["db", "web"]);
+  assert.match((await call(`/api/apps/${id}/command`, { command: "ls", service: "other" })).error, /no service other/); assert.equal((await call(`/api/apps/${id}/command`, { command: "ls", service: "db" })).status, 200);
+  await until(() => fs.readFileSync(path.join(home, "calls.log"), "utf8").includes('["exec","dh-fill-db-1","sh","-c","ls"]'));
+  push("plain", { version: 1, port: 20485 }); fs.writeFileSync(path.join(home, "repos", "plain", ".env.example"), "SMTP_HOST=\nOTHER=\n"); push("plain", { version: 1, n: 1 });
+  const p = await create({ name: "plain", port: 20485, domains: "plain.test" }); assert.equal(p.d.status, "live", p.d.log); assert.deepEqual((await call(`/api/apps/${p.id}`)).env_items.map((i) => i.value), ["{{shared.SMTP_HOST}}"]); assert.equal((await call(`/api/apps/${p.id}`)).pending, false);
+  write(2, "${JWT_SECRET:?x}${UNASKED:-}"); const n = (await call(`/api/apps/${id}/deploy`, {})).deployment;
+  await until(async () => !["queued", "running"].includes((await call(`/api/deployments/${n}`)).status));
+  assert.deepEqual(await vars(), v, "nothing is made up for an app that already ran"); assert.ok((await call(`/api/apps/${id}`)).expected_env.includes("JWT_SECRET"));
 });
