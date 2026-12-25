@@ -3,6 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const dataDir = path.resolve(process.env.DATA_DIR || "data");
+/** The fuller of two disks: the one with the panel's data, and the one Docker keeps this container (and all images) on. */
+export function disk() {
+  return [dataDir, "/"].map((p) => fs.statfsSync(p)).map((d) => ({ free: d.bavail * d.bsize, total: d.blocks * d.bsize })).sort((a, b) => a.free - b.free)[0];
+}
 fs.mkdirSync(path.join(dataDir, "logs"), { recursive: true, mode: 0o700 });
 
 export const db = new DatabaseSync(path.join(dataDir, "deckhand.db"));
@@ -54,6 +58,7 @@ db.exec(`
 // Columns added after the first version.
 for (const [table, column, type] of [
   ["app", "source_id", "INTEGER"], ["app", "live_config", "TEXT"], ["app", "expected_env", "TEXT NOT NULL DEFAULT '[]'"],
+  ...["build_command", "start_command", "publish_dir"].map((c) => ["app", c, "TEXT NOT NULL DEFAULT ''"]),
   ["deployment", "build_key", "TEXT"], ["deployment", "fresh", "INTEGER NOT NULL DEFAULT 0"], ["deployment", "diagnosis", "TEXT"],
 ]) {
   if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);

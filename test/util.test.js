@@ -16,7 +16,7 @@ test("domains", () => {
 test("app settings", () => {
   const a = cleanApp({ ...base, mounts: "/app/data/\n/app/data", base_dir: "./web/" });
   assert.equal(a.mounts, "/app/data"); assert.equal(a.base_dir, "web"); assert.equal(a.branch, "main");
-  for (const o of [{ name: "A b" }, { name: "deckhand-x" }, { repo: "file:///etc" }, { repo: "--upload-pack=x" }, { repo: "https://u:p@github.com/a" }, { branch: "--x" }, { base_dir: "../.." }, { dockerfile: "a/../../b" }, { port: 0 }, { port: "3e" }, { mounts: "data" }, { mounts: "/app" }, { mounts: "/x/../etc" }, { mounts: "/a:ro" }, { health_path: "x" }, { memory_mb: 3 }, { type: "image", image: "--privileged" }]) bad(() => cleanApp({ ...base, ...o }));
+  for (const o of [{ name: "A b" }, { name: "deckhand-x" }, { repo: "file:///etc" }, { repo: "--upload-pack=x" }, { repo: "https://u:p@github.com/a" }, { branch: "--x" }, { base_dir: "../.." }, { dockerfile: "a/../../b" }, { port: 0 }, { port: "3e" }, { mounts: "data" }, { mounts: "/app" }, { mounts: "/x/../etc" }, { mounts: "/a:ro" }, { health_path: "x" }, { start_command: "a\nUSER root" }, { build_command: "a \\" }, { publish_dir: "../x" }, { memory_mb: 3 }, { type: "image", image: "--privileged" }]) bad(() => cleanApp({ ...base, ...o }));
 });
 test("secrets and passwords", () => {
   const s = seal("päss"); assert.equal(unseal(s), "päss"); assert.ok(!s.includes("p"  + "äss"));

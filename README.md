@@ -15,13 +15,17 @@ The panel itself used 28 MB of memory after starting and 33 MB after 1000 reques
 
 ## Install
 
-A Linux server (64-bit) with ports 80 and 443 free. Building a Next.js app needs about 2 GB of memory, or swap.
+A Linux server (64-bit) with ports 80 and 443 free. Building a Next.js app needs about 2 GB of memory, or swap. 20 GB of disk is comfortable;
+with less than 3 GB free, the build cache is removed before each build.
 
 1. Point a domain for the panel at the server, for example `panel.example.com`.
 2. Copy this folder there (without `upstream/`), for example through a private Git repository.
 3. In the folder on the server:
 
        sudo bash install.sh panel.example.com
+
+No domain yet? `sudo bash install.sh auto` uses free addresses below `<ip>.sslip.io`: the panel gets `panel.…`, and every new app is offered
+one of its own, with HTTPS. Open ports 80 and 443 in your cloud provider's firewall.
 
 It checks for Docker and installs the latest version if there is none, starts both containers and prints a setup code. Open the panel and use the code to choose a password.
 Without a domain the panel is only reachable through an SSH tunnel; the script prints the command.
@@ -64,7 +68,9 @@ Pick a health check page that uses the database. A `/` that only redirects also 
 ## How a deployment works
 
 1. Fetch the branch. The token never appears in the log or the process list.
-2. Build: the repository's `Dockerfile`, otherwise a Node.js app (npm, pnpm or yarn), otherwise a static `index.html` site.
+2. Build: the repository's `Dockerfile`, otherwise what is found: Node.js (npm, pnpm or yarn), a React, Vite, Vue, Angular or Astro site (built, then served as
+   files), Python (Flask, FastAPI, Django, Streamlit), Go, PHP (Laravel) or a static `index.html` site. A `Procfile` is respected; build command, start command
+   and output folder can be set by hand.
 3. Start the new version next to the old one and wait for its health check.
 4. Switch the proxy, then stop the old version. If anything fails before that, the old version stays.
 
@@ -121,6 +127,6 @@ several users and several servers. If you need those now, use Coolify itself.
 
 ## Code
 
-`src/deploy.js` queue, build, rollout, recovery · `src/buildplan.js` build detection · `src/proxy.js` Caddy · `src/sources.js` GitHub, GitLab, Gitea · `src/jobs.js` backups and commands · `src/s3.js` · `src/cron.js` ·
+`src/deploy.js` queue, build, rollout, recovery · `src/buildplan.js`, `src/languages.js` build detection · `src/proxy.js` Caddy · `src/sources.js` GitHub, GitLab, Gitea · `src/jobs.js` backups and commands · `src/s3.js` · `src/cron.js` ·
 `src/notify.js` messages · `src/diagnose.js` error causes · `src/live.js`, `src/watch.js` live updates · `src/server.js` API, sign-in, webhook ·
 `public/` interface · `test/fake/` the pretend Docker

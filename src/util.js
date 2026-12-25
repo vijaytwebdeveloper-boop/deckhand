@@ -117,7 +117,7 @@ export function cleanApp(input) {
   if (app.name.startsWith("deckhand") || app.name === "localhost") fail("This name is reserved");
   if (!["git", "image"].includes(app.type)) fail("Choose a Git repository or a Docker image");
 
-  Object.assign(app, { repo: "", branch: "", base_dir: "", dockerfile: "", image: "" });
+  Object.assign(app, { repo: "", branch: "", base_dir: "", dockerfile: "", image: "", build_command: "", start_command: "", publish_dir: "" });
   if (app.type === "git") {
     let url;
     try { url = new URL(s("repo")); } catch { fail("Repository: enter its https:// address"); }
@@ -129,6 +129,12 @@ export function cleanApp(input) {
     if (!/^[\w][\w./-]{0,199}$/.test(app.branch) || app.branch.includes("..")) fail("Branch name is not valid");
     app.base_dir = relPath(input.base_dir, "Folder");
     app.dockerfile = relPath(input.dockerfile, "Dockerfile");
+    app.publish_dir = relPath(input.publish_dir, "Output folder");
+    for (const [k, label] of [["build_command", "Build command"], ["start_command", "Start command"]]) {
+      app[k] = s(k);
+      // It becomes one line of a Dockerfile.
+      if (app[k].length > 1000 || /[\0-\x1f]|\\$/.test(app[k]) || app[k].includes("<<")) fail(`${label} must be a single line of up to 1000 characters`);
+    }
   } else {
     app.image = s("image");
     if (!/^[a-z0-9][\w./:@-]{0,254}$/.test(app.image)) fail("Docker image is not valid, for example postgres:18-alpine");

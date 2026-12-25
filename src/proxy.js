@@ -6,11 +6,16 @@ import { parseDomains } from "./util.js";
 
 const file = path.join(dataDir, "caddy", "Caddyfile");
 export const panelDomain = () => parseDomains(process.env.PANEL_DOMAIN)[0] ?? "";
+/** New Git apps are offered an address below this name, for example 1-2-3-4.sslip.io. */
+export const appsDomain = () => parseDomains(process.env.APPS_DOMAIN)[0] ?? "";
+
+// Caddy answers unknown names with an empty page and status 200, which looks like a broken app.
+const NOBODY = `http:// {\n\theader -Server\n\trespond "No app is running at this address." 404\n}\n`;
 
 /** routes: [{ domains: string[], upstream: "container:port" }] */
 export function caddyfile(routes) {
   return `# Written by Deckhand. Changes made here are overwritten.\n` + routes.filter((r) => r.domains.length).map((r) =>
-    `${r.domains.join(", ")} {\n\tencode zstd gzip\n\theader -Server\n\treverse_proxy ${r.upstream} {\n\t\tstream_close_delay 1m\n\t}\n}\n`).join("");
+    `${r.domains.join(", ")} {\n\tencode zstd gzip\n\theader -Server\n\treverse_proxy ${r.upstream} {\n\t\tstream_close_delay 1m\n\t}\n}\n`).join("") + NOBODY;
 }
 
 /** next: { app_id, container, port } replaces what is live, before it is saved as live. */

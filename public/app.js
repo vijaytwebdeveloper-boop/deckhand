@@ -186,7 +186,7 @@ async function home(p) {
 
 const secret = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, "0")).join("");
 const presets = {
-  git: ["Git repository", () => ({ type: "git", port: 3000, branch: "main", health_path: "/" })],
+  git: ["Git repository", () => ({ type: "git", port: 3000, health_path: "/" })],
   image: ["Docker image", () => ({ type: "image", port: 80, health_path: "/" })],
   postgres: ["PostgreSQL", () => { const p = secret(); return { type: "image", name: "postgres", image: "postgres:18-alpine", port: 5432, mounts: "/var/lib/postgresql", env: `POSTGRES_USER=app\nPOSTGRES_DB=app\nPOSTGRES_PASSWORD=${p}`, hint: (n) => `postgres://app:${p}@${n}:5432/app` }; }],
   mariadb: ["MariaDB (MySQL)", () => { const p = secret(); return { type: "image", name: "mariadb", image: "mariadb:11", port: 3306, mounts: "/var/lib/mysql", env: `MARIADB_USER=app\nMARIADB_DATABASE=app\nMARIADB_PASSWORD=${p}\nMARIADB_RANDOM_ROOT_PASSWORD=1`, hint: (n) => `mysql://app:${p}@${n}:3306/app` }; }],
@@ -308,7 +308,7 @@ const appName = (repo) => repo.split("/").at(-1).toLowerCase().replace(/[^a-z0-9
 function gitFields(a, sources, input) {
   const repoList = h("datalist", { id: "repo-list" }), branchList = h("datalist", { id: "branch-list" });
   const repo = input("repo", "Repository", null, { required: true, type: "url", placeholder: "https://github.com/you/project", list: "repo-list" });
-  const branch = input("branch", "Branch", null, { required: true, list: "branch-list" });
+  const branch = input("branch", "Branch", a.id ? null : "Empty: the repository's default branch", { required: !!a.id, list: "branch-list" });
   const token = input("git_token", "Access token", a.has_token ? "A token is saved. Leave empty to keep it." : "Only for a private repository, when you use no source", { type: "password", autocomplete: "off" });
   const note = h("small"), select = h("select", { name: "source_id" }, h("option", { value: "" }, "None: public repository or own token"), sources.map((s) => h("option", { value: s.id }, `${s.name} (${s.account})`)));
   select.value = a.source_id ?? "";
@@ -353,7 +353,10 @@ function fields(a, isNew, sources = []) {
       a.type === "git" ? [
         gitFields(a, sources, input),
         input("base_dir", "Folder", "Only when the app is not at the top of the repository"),
-        input("dockerfile", "Dockerfile", "Leave empty to detect: Dockerfile, Node.js or static site"),
+        input("dockerfile", "Dockerfile", "Leave empty to detect: Dockerfile, Node.js, React/Vite, Python, Go, PHP or static site"),
+        input("build_command", "Build command", "Only to replace the detected one. Not used with a Dockerfile.", { autocomplete: "off" }),
+        input("start_command", "Start command", "Only to replace the detected one. $PORT is the port below.", { autocomplete: "off", placeholder: "gunicorn app:app --bind 0.0.0.0:$PORT" }),
+        input("publish_dir", "Output folder", "Only for a site that is built to files and not found by itself, like dist"),
       ] : input("image", "Docker image", null, { required: true, placeholder: "nginx:alpine" }))),
     h("section", { class: "card" }, h("h2", null, "Address and start-up"), h("div", { class: "fields" },
       input("domains", "Domains", "Separate with commas. HTTPS certificates are automatic once DNS points here. Leave empty to keep it private.", { placeholder: "crm.example.com" }),
@@ -369,7 +372,7 @@ function fields(a, isNew, sources = []) {
 const formData = (form) => ({ ...Object.fromEntries(new FormData(form)), auto_deploy: form.elements.auto_deploy?.checked, clear_token: form.elements.clear_token?.checked });
 
 async function newApp() {
-  const body = h("div"), { sources } = await api("/sources"), given = prefill;
+  const body = h("div"), [{ sources }, { appsDomain }] = await Promise.all([api("/sources"), api("/overview")]), given = prefill;
   prefill = null;
   const pick = (key) => {
     const a = { ...(key === "git" ? { source_id: sources[0]?.id } : {}), ...presets[key][1](), ...(key === "git" ? given : {}) };
@@ -379,6 +382,16 @@ async function newApp() {
       go(`#/deployment/${r.deployment}`);
     }) }, fields(a, true, sources), uri && h("section", { class: "card" }, h("h2", null, "Connection address"), h("p", { class: "dim small" }, "For your other apps on this server. It is not reachable from the internet."), uri),
     h("div", null, h("button", { class: "primary" }, "Create and deploy")));
+    // A ready address that follows the name, until it is changed by hand.
+    const { name, domains, repo } = form.elements;
+    if (key === "git" && appsDomain) {
+      let own = false;
+      const suggest = () => { if (!own) domains.value = name.value ? appsDomain.replace(/^(http:\/\/)?/, (s) => `${s}${name.value.trim().toLowerCase()}.`) : ""; };
+      domains.addEventListener("input", () => { own = !!domains.value; });
+      name.addEventListener("input", suggest);
+      repo.addEventListener("change", () => { if (!name.value) name.value = appName(repo.value.replace(/\/+$|\.git$/g, "")); suggest(); });
+      suggest();
+    }
     if (uri) form.elements.name.addEventListener("input", (e) => { uri.textContent = a.hint(e.target.value); });
     body.replaceChildren(form);
   };

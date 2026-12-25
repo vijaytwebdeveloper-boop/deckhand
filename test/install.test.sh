@@ -19,7 +19,8 @@ case "$*" in
 esac'
   touch "$d/started" "$d/compose"
   eval "$4"
-  local out code; out=$(PATH="$d/bin:/usr/bin:/bin" bash "$d/app/install.sh" ${5+"$5"} 2>&1); code=$?
+  for t in awk bash basename cat chmod cut dirname grep head ln mkdir mktemp mv od readlink rm sed seq sh tail touch tr; do [ -e "$d/bin/$t" ] || ln -s "$(command -v $t)" "$d/bin/$t"; done
+  local out code; out=$(PATH="$d/bin" "$BASH" "$d/app/install.sh" ${5+"$5"} 2>&1); code=$?
   if [ "$code" = "$3" ] && [[ "$out" == *"$2"* ]] && eval "${6:-true}"; then echo "ok   $1"; else echo "FAIL $1 (exit $code)"; echo "$out" | sed 's/^/     /'; failed=1; fi
   rm -rf "$d"
 }
@@ -29,6 +30,7 @@ check "Docker too old: says so" "too old" 1 'echo 20.10.7 > "$d/version"' &
 check "Docker not running: started" "Starting Docker" 0 'rm "$d/started"' &
 check "Compose missing: installed" "Installing the Docker Compose plugin" 0 'rm "$d/compose"' &
 check "port in use" "port 80 is in use" 1 'put ss "echo LISTEN"' &
+check "auto: address from the public IP" "https://panel.1-2-3-4.sslip.io" 0 'put curl "echo 1.2.3.4"' auto 'grep -q "^APPS_DOMAIN=1-2-3-4.sslip.io$" "$d/app/.env"' &
 check "bad domain" "is not a domain name" 1 '' 'x;reboot' &
 check "second run keeps the secrets" "https://a.example.com" 0 'printf "SECRET_KEY=keep\nSETUP_CODE=me\nPANEL_DOMAIN=a.example.com\n" > "$d/app/.env"' &
 wait

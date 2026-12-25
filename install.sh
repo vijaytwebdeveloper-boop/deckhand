@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Installs or updates Deckhand on a Linux server. Run it again to update: apps and data stay.
-#   sudo ./install.sh [panel.example.com]
+#   sudo ./install.sh panel.example.com   with your own domain
+#   sudo ./install.sh auto                without one: free addresses below <ip>.sslip.io, with HTTPS
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
@@ -44,7 +45,7 @@ version=$(docker version --format '{{.Server.Version}}')
 [ "${version%%.*}" -ge "$MIN_DOCKER" ] 2>/dev/null || die "Docker $version is too old, version $MIN_DOCKER or newer is needed. Updating it restarts your running containers: https://docs.docker.com/engine/install/"
 if ! docker compose version >/dev/null 2>&1; then
   echo "Installing the Docker Compose plugin"
-  add_package docker-compose-plugin docker-compose-v2 || true
+  add_package docker-compose-plugin docker-compose-v2 docker-compose || true
   docker compose version >/dev/null 2>&1 || die "could not install the Docker Compose plugin: https://docs.docker.com/compose/install/linux/"
 fi
 
@@ -59,7 +60,12 @@ fi
 umask 077
 value() { [ ! -f .env ] || sed -n "s/^$1=//p" .env | tail -1; }
 random() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
-secret=$(value SECRET_KEY); code=$(value SETUP_CODE); domain=${1-$(value PANEL_DOMAIN)}
+secret=$(value SECRET_KEY); code=$(value SETUP_CODE); domain=${1-$(value PANEL_DOMAIN)}; apps=$(value APPS_DOMAIN)
+if [ "$domain" = auto ]; then
+  ip=$(curl -4fsS -m 10 https://api.ipify.org || curl -4fsS -m 10 https://ifconfig.me/ip || true)
+  [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "could not find this server's public IP address. Give a domain instead: sudo bash install.sh panel.example.com"
+  apps=${ip//./-}.sslip.io; domain=panel.$apps
+fi
 if [ -z "$secret" ] && [ -e data/deckhand.db ]; then die ".env is missing, but data exists. Restore the old .env: saved variables cannot be read without its SECRET_KEY."; fi
 if ! [[ "$domain" =~ ^((http://)?[A-Za-z0-9.-]+)?$ ]]; then die "'$domain' is not a domain name"; fi
 
@@ -74,6 +80,7 @@ cat > .env.new <<ENV
 SECRET_KEY=${secret:-$(random 32)}
 SETUP_CODE=${code:-$(random 12)}
 PANEL_DOMAIN=$domain
+APPS_DOMAIN=$apps
 ENV
 mv .env.new .env
 
@@ -92,6 +99,7 @@ echo
 
 if [ -n "$domain" ]; then
   case "$domain" in http://*) echo "Panel:      $domain" ;; *) echo "Panel:      https://$domain" ;; esac
+  echo "            Ports 80 and 443 must be open in your cloud provider's firewall."
 else
   echo "Panel:      only from this server, on http://127.0.0.1:8000"
   echo "            From your computer: ssh -L 8000:127.0.0.1:8000 <user>@<server>, then open http://localhost:8000"

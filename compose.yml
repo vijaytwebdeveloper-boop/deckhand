@@ -11,6 +11,7 @@ services:
       SECRET_KEY: ${SECRET_KEY:?run install.sh first}
       SETUP_CODE: ${SETUP_CODE:?run install.sh first}
       PANEL_DOMAIN: ${PANEL_DOMAIN:-}
+      APPS_DOMAIN: ${APPS_DOMAIN:-}
     volumes:
       # Gives the panel full control of Docker, which means root on this server.
       - /var/run/docker.sock:/var/run/docker.sock

@@ -35,3 +35,34 @@ test("packages are installed before the source is copied, but only when that is 
   const next = plan(repo({ "package.json": { dependencies: { next: "1" }, scripts: { start: "x", build: "y" } } }), { port: 1, name: "crm" }).content;
   assert.match(next, /id=next-crm,target=\/app\/\.next\/cache/); assert.equal(next.split("COPY . .").length, 2);
 });
+test("frontends are built and served as files, never by their development server", () => {
+  const react = { devDependencies: { vite: "1" }, scripts: { dev: "vite", build: "vite build" } };
+  for (const pkg of [react, { dependencies: { "react-scripts": "5" }, scripts: { start: "react-scripts start", build: "react-scripts build" } }]) {
+    const p = plan(repo({ "package.json": pkg, "index.html": "" }), { port: 3000 });
+    assert.equal(p.kind, "website built with Node.js"); assert.match(p.content, /AS build[\s\S]*npm run build[\s\S]*FROM caddy[\s\S]*:3000[\s\S]*\/index\.html/);
+  }
+  const server = { ...react, dependencies: { express: "5" }, scripts: { build: "vite build", start: "node server.js" } };
+  assert.equal(plan(repo({ "package.json": server }), { port: 1 }).kind, "Node.js");
+  assert.match(plan(repo({ "package.json": server }), { port: 1, publish: "out" }).content, /cp -r "out" \/out/);
+  assert.equal(plan(repo({ "package.json": { devDependencies: { prettier: "1" } }, "index.html": "" }), { port: 1 }).kind, "static site");
+});
+test("Python: how it starts and what it installs", () => {
+  const py = (files, o) => plan(repo(files), { port: 1, ...o }).content;
+  assert.match(py({ "requirements.txt": "flask", "app.py": "app = Flask(__name__)" }), /pip install gunicorn[\s\S]*exec gunicorn app:app --bind 0\.0\.0\.0:\$PORT/);
+  assert.match(py({ "requirements.txt": "fastapi", "main.py": "api: FastAPI = FastAPI()" }), /exec uvicorn main:api/);
+  assert.match(py({ "requirements.txt": "streamlit", "app.py": "" }), /streamlit run app\.py/);
+  assert.match(py({ "requirements.txt": "x", "app.py": "", Procfile: "web: python app.py --fast\nworker: y" }), /exec python app\.py --fast"/);
+  assert.match(py({ "requirements.txt": "psycopg2==2", "app.py": "" }), /libpq-dev/); assert.doesNotMatch(py({ "requirements.txt": "psycopg2-binary", "app.py": "" }), /libpq-dev/);
+  assert.match(py({ "requirements.txt": "x" }, { start: "a && b" }), /\["sh","-c","a && b"\]/);
+  assert.throws(() => py({ "requirements.txt": "x" }), /start command/);
+  const d = repo({ "manage.py": "", "requirements.txt": "django", "package.json": "{}" }); fs.mkdirSync(path.join(d, "site")); fs.writeFileSync(path.join(d, "site/wsgi.py"), "");
+  assert.match(plan(d, { port: 1, mounts: ["/app/data"] }).content, /mkdir -p "\/app\/data"[\s\S]*gunicorn site\.wsgi/);
+});
+test("Go and PHP", () => {
+  assert.match(plan(repo({ "go.mod": "", "main.go": "package main" }), { port: 1 }).content, /-o \/out\/server \.\n[\s\S]*exec server/);
+  const d = repo({ "go.mod": "", "lib.go": "package lib" }); assert.throws(() => plan(d, { port: 1 }), /build command/);
+  fs.mkdirSync(path.join(d, "cmd/web"), { recursive: true }); fs.writeFileSync(path.join(d, "cmd/web/main.go"), "package main"); assert.match(plan(d, { port: 1 }).content, /\.\/cmd\/web/);
+  const p = plan(repo({ "composer.json": { require: { php: "^8.2", "ext-intl": "*" } }, artisan: "", "package.json": "{}" }), { port: 81 });
+  assert.equal(p.kind, "PHP"); assert.match(p.content, /php:8\.2-apache[\s\S]*intl[\s\S]*Listen 81/);
+  assert.equal(plan(repo({ "index.php": "" }), { port: 1 }).kind, "PHP");
+});

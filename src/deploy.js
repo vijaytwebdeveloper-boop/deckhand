@@ -2,7 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
-import { all, dataDir, get, insert, logFile, run, update } from "./db.js";
+import { all, dataDir, disk, get, insert, logFile, run, update } from "./db.js";
 import { docker, exec } from "./exec.js";
 import { diagnose } from "./diagnose.js";
 import { changed, logged, notice } from "./live.js";
@@ -129,7 +129,7 @@ async function prepareImage(app, d, env, { log, raw, signal }) {
     if (real !== root && !real.startsWith(root + path.sep)) throw new UserError("The folder points outside the repository");
 
     update("app", app.id, { expected_env: JSON.stringify(expectedEnv(real)) });
-    const p = plan(real, { name: app.name, dockerfile: app.dockerfile, port: app.port, mounts: splitMounts(app.mounts) });
+    const p = plan(real, { name: app.name, dockerfile: app.dockerfile, port: app.port, mounts: splitMounts(app.mounts), build: app.build_command, start: app.start_command, publish: app.publish_dir });
     const envKey = fingerprint(env);
     const buildKey = fingerprint([sha, app.repo, app.base_dir, p.file ?? p.content, envKey]);
     const same = !d.fresh && get("SELECT id, image FROM deployment WHERE app_id = ? AND build_key = ? AND status = 'live' AND image IS NOT NULL ORDER BY id DESC LIMIT 1", app.id, buildKey);
@@ -138,6 +138,7 @@ async function prepareImage(app, d, env, { log, raw, signal }) {
       update("deployment", d.id, { image: same.image, build_key: buildKey });
       return same.image;
     }
+    await makeRoom(log);
     const begun = Date.now();
     log(`Building: ${p.kind}${d.fresh ? ", from scratch" : ""}`);
     let file = path.join(real, p.file ?? "");
@@ -174,6 +175,12 @@ function gitEnv(app) {
     });
   }
   return env;
+}
+
+/** The branch a repository opens with. When it cannot be read, the first deployment explains why. */
+export async function defaultBranch(app) {
+  const out = await exec("git", ["ls-remote", "--symref", "--", app.repo, "HEAD"], { env: gitEnv(app), timeout: 20_000 }).catch(() => "");
+  return /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(out)?.[1] ?? "main";
 }
 
 // ---- rollout ----
@@ -318,6 +325,19 @@ async function cleanup(app) {
   }
   const old = all("SELECT id FROM deployment WHERE app_id = ? AND status NOT IN ('queued', 'running') AND image IS NULL ORDER BY id DESC LIMIT -1 OFFSET ?", app.id, KEEP_DEPLOYMENTS);
   for (const { id } of old) { fs.rmSync(logFile(id), { force: true }); run("DELETE FROM deployment WHERE id = ?", id); }
+}
+
+/** A small disk fills up within a few builds. Better a slower build than one that stops halfway. */
+const LOW_DISK = 3e9;
+async function makeRoom(log) {
+  const before = disk().free;
+  if (before > LOW_DISK) return;
+  log(`Only ${(before / 1e9).toFixed(1)} GB free: removing old build cache`);
+  try {
+    await docker(["image", "prune", "--force"], { timeout: 300_000 });
+    await docker(["builder", "prune", "--all", "--force"], { timeout: 300_000 });
+    log(`${(disk().free / 1e9).toFixed(1)} GB free now`);
+  } catch (e) { log(`Warning: ${e.message}`); }
 }
 
 /** Daily: untagged images and build cache nobody used for a week. Nothing that belongs to a container or a volume. */

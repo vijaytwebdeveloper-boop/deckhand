@@ -81,4 +81,4 @@ else if (cmd === "ps") {
   }
 } else if (cmd === "exec") { if (fs.existsSync(at("proxy-broken"))) die("adapting config: broken");
 } else if (cmd === "volume") fs.rmSync(at("volumes", args.at(-1)), { recursive: true, force: true });
-else if (cmd !== "update") die(`fake docker does not know: ${args.join(" ")}`);
+else if (cmd !== "update" && sub !== "prune") die(`fake docker does not know: ${args.join(" ")}`);

@@ -5,9 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
-import { all, dataDir, get, insert, logFile, run, setSetting, setting, update } from "./db.js";
+import { all, disk, get, insert, logFile, run, setSetting, setting, update } from "./db.js";
 import { docker } from "./exec.js";
-import { busy, cancel, configOf, deleteApp, enqueue, prune, recover, restartApp, rollback, shutdown, stopApp } from "./deploy.js";
+import { busy, cancel, configOf, defaultBranch, deleteApp, enqueue, prune, recover, restartApp, rollback, shutdown, stopApp } from "./deploy.js";
 import { changed, notice, subscribe } from "./live.js";
 import { addHook, branches, checkBelongs, checkSource, checkSources, deleteSource, listSources, repositories, saveSource } from "./sources.js";
 import { backup, backupFile, backupKind, command, deleteBackup, restore, saveSchedule, saveStorage, startSchedules, storage, zone } from "./jobs.js";
@@ -15,7 +15,7 @@ import { checkZone } from "./cron.js";
 import { deleteChannel, listChannels, saveChannel, testChannel } from "./notify.js";
 import { containerStates } from "./socket.js";
 import { watch } from "./watch.js";
-import { applyProxy, panelDomain } from "./proxy.js";
+import { applyProxy, appsDomain, panelDomain } from "./proxy.js";
 import { UserError, checkPassword, cleanApp, envItems, envText, hashPassword, parseDomains, parseEnv, same, seal, sha256, token, unseal } from "./util.js";
 
 const SESSION_DAYS = 14;
@@ -176,11 +176,11 @@ const routes = [
   ["GET", /^\/api\/overview$/, async () => {
     let states = {}, dockerError = null;
     try { states = await statesNow(); } catch (e) { dockerError = e.message; }
-    const disk = fs.statfsSync(dataDir);
+    const space = disk();
     return {
       apps: all("SELECT * FROM app ORDER BY name").map((a) => ({ ...present(a), runtime: states[a.container] ?? null })),
-      server: { load: os.loadavg()[0], cpus: os.cpus().length, memory: [os.totalmem() - os.freemem(), os.totalmem()], disk: [(disk.blocks - disk.bavail) * disk.bsize, disk.blocks * disk.bsize], dockerError },
-      panelDomain: panelDomain(), openErrors: get(`SELECT COUNT(*) AS n FROM deployment d WHERE ${OPEN}`).n,
+      server: { load: os.loadavg()[0], cpus: os.cpus().length, memory: [os.totalmem() - os.freemem(), os.totalmem()], disk: [space.total - space.free, space.total], dockerError },
+      panelDomain: panelDomain(), appsDomain: appsDomain(), openErrors: get(`SELECT COUNT(*) AS n FROM deployment d WHERE ${OPEN}`).n,
     };
   }],
   ["POST", /^\/api\/apps$/, async (_, body) => {
@@ -188,7 +188,12 @@ const routes = [
     checkDomains(app);
     if (get("SELECT 1 FROM app WHERE name = ?", app.name)) throw new UserError("An app with this name exists");
     parseEnv(body.env);
-    const id = insert("app", { ...app, source_id: sourceFor(app, body), env: seal(String(body.env ?? "")), git_token: body.git_token ? seal(String(body.git_token).trim()) : "", hook_secret: seal(token()) });
+    const values = { ...app, source_id: sourceFor(app, body), env: seal(String(body.env ?? "")), git_token: body.git_token ? seal(String(body.git_token).trim()) : "", hook_secret: seal(token()) };
+    if (app.type === "git" && !String(body.branch ?? "").trim()) {
+      values.branch = await defaultBranch(values);
+      if (get("SELECT 1 FROM app WHERE name = ?", app.name)) throw new UserError("An app with this name exists");
+    }
+    const id = insert("app", values);
     return { id, deployment: body.deploy ? enqueue(id, "First deployment") : null };
   }],
   ["GET", /^\/api\/apps\/(\d+)$/, async ([id]) => {
@@ -356,8 +361,8 @@ if (process.argv[2] === "reset-password") {
   let full = false;
   setInterval(() => {
     let d;
-    try { d = fs.statfsSync(dataDir); } catch { return; }
-    const used = 1 - d.bavail / d.blocks;
+    try { d = disk(); } catch { return; }
+    const used = 1 - d.free / d.total;
     if (used > 0.9 && !full) notice({ kind: "bad", text: `The server's disk is ${Math.round(used * 100)}% full`, link: "#/" });
     full = used > (full ? 0.85 : 0.9);
   }, 600_000).unref();
