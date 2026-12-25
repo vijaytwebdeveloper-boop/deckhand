@@ -216,7 +216,9 @@ async function prepareImage(app, d, { build: env, run: runEnv }, { log, raw, sig
       file = path.join(work, "Dockerfile");
       fs.writeFileSync(file, p.content);
       // Next to a generated Dockerfile this keeps local leftovers out of the image. One in the repository wins.
-      if (!fs.existsSync(path.join(real, ".dockerignore"))) fs.writeFileSync(path.join(real, ".dockerignore"), ".git\n**/node_modules\n.next\n.env*\n");
+      const ignore = path.join(real, ".dockerignore");
+      // A link that leads nowhere must not decide where this is written.
+      if (!fs.existsSync(ignore)) { fs.rmSync(ignore, { force: true }); fs.writeFileSync(ignore, ".git\n**/node_modules\n.next\n.env*\n"); }
     }
     const secrets = path.join(work, "env");
     fs.writeFileSync(secrets, Object.entries(env).map(([k, v]) => `${k}=${shellQuote(v)}\n`).join(""), { mode: 0o600 });

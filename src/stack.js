@@ -61,7 +61,18 @@ export function rewrite(spec, { app, id, root, host }) {
     if (real !== root && !real.startsWith(root + path.sep)) no(`${what} links to a place outside the repository`);
     return true;
   };
-  const onHost = (p) => host + path.resolve(p).slice(root.length);
+  // Mounted by its real place, so that no link has to be followed later on the server.
+  const mounted = [], own = [];
+  const mount = (v) => { const m = { ...v, source: fs.realpathSync(v.source) }; mounted.push(m); return m; };
+  /**
+   * A container that may change a folder can replace what is in it by a link to anywhere on the server, and Docker would follow it when it
+   * mounts that place the next time. So whatever lies inside such a folder and is mounted by itself comes from a copy no container can reach.
+   */
+  const place = (p, open) => {
+    if (!open.some((folder) => p.startsWith(folder))) return host + p.slice(root.length);
+    if (!own.includes(p)) { own.push(p); notes.push(`${path.relative(root, p)} is inside a folder that a service may change, so it is mounted from a copy of its own`); }
+    return `${host}-own/${own.indexOf(p)}`;
+  };
   const volumes = Object.fromEntries(Object.entries(spec.volumes ?? {}).map(([k, v]) => {
     if (v?.external) no(`Volume ${k} is external. Volumes of other apps cannot be used.`);
     if (!empty(v?.driver_opts) || (v?.driver && v.driver !== "local")) no(`Volume ${k} has a driver or options, which are not supported`);
@@ -106,7 +117,7 @@ export function rewrite(spec, { app, id, root, host }) {
       if (["/etc/localtime", "/etc/timezone"].includes(v.source)) return { type: "bind", source: v.source, target: v.target, read_only: true };
       const there = inside(v.source, `Service ${n}`);
       const hollow = there && !v.read_only && fs.statSync(v.source).isDirectory() && !fs.readdirSync(v.source).some((f) => ![".gitkeep", ".gitignore", ".keep"].includes(f));
-      if (there && !hollow) return { type: "bind", source: onHost(v.source), target: v.target, ...(v.read_only ? { read_only: true } : {}) };
+      if (there && !hollow) return mount({ type: "bind", source: v.source, target: v.target, ...(v.read_only ? { read_only: true } : {}) });
       // A folder for data: a fresh checkout would lose it, a volume does not.
       const relative = path.relative(root, v.source), key = `data-${sha256(relative).slice(0, 8)}`;
       if (!volumes[key]) notes.push(`${relative} is kept in a volume, so it survives deployments`);
@@ -141,9 +152,11 @@ export function rewrite(spec, { app, id, root, host }) {
   if (services[main].scale > 1 || services[main].deploy?.replicas > 1) no(`Service ${main} gets the domain and can only run once`);
   networks[NET] = { external: true, name: "deckhand" };
   const top = { name: project(app), networks, volumes };
-  const moved = (list) => Object.fromEntries(Object.entries(list).map(([k, v]) => [k, v.file ? { ...v, file: onHost(v.file) } : v]));
+  const open = mounted.filter((m) => !m.read_only).map((m) => m.source + path.sep);
+  for (const m of mounted) m.source = place(m.source, open);
+  const moved = (list) => Object.fromEntries(Object.entries(list).map(([k, v]) => [k, v.file ? { ...v, file: place(fs.realpathSync(v.file), open) } : v]));
   return {
-    main, port, notes, made, offers: Object.fromEntries(names.map((n) => [n, targets(services[n])])), builds: Object.keys(builds).length ? { ...top, services: builds, secrets } : null,
+    main, port, notes, made, own, offers: Object.fromEntries(names.map((n) => [n, targets(services[n])])), builds: Object.keys(builds).length ? { ...top, services: builds, secrets } : null,
     file: { ...top, services: out, configs: moved(configs), secrets: moved(secrets) },
   };
 }
@@ -187,6 +200,13 @@ export async function prepareStack(app, d, src, env, { log, raw, signal, complet
     const tar = path.join(path.dirname(root), "files.tar");
     await exec("tar", ["-cf", tar, "-C", root, "."], { signal });
     await dockerPipe(["run", "--rm", "--interactive", "--network", "none", "--volume", `${host}:/out`, "--entrypoint", "tar", HELPER, "-xf", "-", "-C", "/out"], { input: tar });
+    if (plan.own.length) {
+      const own = path.join(path.dirname(root), "own"), copies = `${tar}.own`;
+      fs.mkdirSync(own);
+      plan.own.forEach((p, i) => fs.cpSync(p, path.join(own, String(i)), { recursive: true, verbatimSymlinks: true }));
+      await exec("tar", ["-cf", copies, "-C", own, "."], { signal });
+      await dockerPipe(["run", "--rm", "--interactive", "--network", "none", "--volume", `${host}-own:/out`, "--entrypoint", "tar", HELPER, "-xf", "-", "-C", "/out"], { input: copies });
+    }
   }
   return `stack:${d.id}`;
 }
@@ -238,7 +258,7 @@ export async function forgetStack(app, id) {
   let images = [];
   try { images = readStack(app, id)["x-deckhand"].images; } catch { /* already gone */ }
   for (const i of images) await docker(["image", "rm", i]).catch(() => {});
-  await docker(["run", "--rm", "--network", "none", "--volume", `${HOST_DIR}/${app.id}:/s`, "--entrypoint", "rm", HELPER, "-rf", `/s/${id}`]).catch(() => {});
+  await docker(["run", "--rm", "--network", "none", "--volume", `${HOST_DIR}/${app.id}:/s`, "--entrypoint", "rm", HELPER, "-rf", `/s/${id}`, `/s/${id}-own`]).catch(() => {});
   fs.rmSync(fileOf(app, id), { force: true });
 }
 export const forgetAllStacks = (app) => fs.rmSync(path.join(dataDir, "stacks", String(app.id)), { recursive: true, force: true });

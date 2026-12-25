@@ -241,6 +241,8 @@ itself, a backup or scheduled command fails, Docker stops or the disk is over 90
 
 ## Security
 
+How to report a problem, and what members and viewers can and cannot do: [SECURITY.md](SECURITY.md).
+
 - The panel controls Docker, which equals root on the server. Use a strong password, and only deploy code you trust.
 - Variables, tokens and webhook secrets are encrypted in the database; the key is in `.env`.
 - All apps share one Docker network and can reach each other by name. The Redis preset has no password.

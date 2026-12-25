@@ -25,6 +25,7 @@ import { applyProxy, appsDomain, hashFor, panelDomain, proxyInfo, restartProxy }
 import { addServer, checkServer, deleteServer, listServers, pollServers, publicKey, remoteStates } from "./servers.js";
 import { addUser, changeOwnPassword, changeUser, deleteUser, listUsers, needsSetup, resetAdmins, setUp, signInAs } from "./users.js";
 import { cleanScope, configOf, saveShared, scopeOf, sharedItems } from "./env.js";
+import { visitor } from "./visitor.js";
 import { UserError, advancedOf, called, cleanAdvanced, cleanApp, cleanTitle, cleanUpload, envItems, envText, parseDomains, parseEnv, parseServiceDomains, same, seal, sha256, token, unseal } from "./util.js";
 
 const SESSION_DAYS = 14;
@@ -41,21 +42,27 @@ const send = (res, status, body, headers = {}) => {
   res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
 };
 
-function readBody(req, limit) {
+/** What people who are not signed in may keep in memory, all of them together. */
+const ROOM = 50_000_000;
+let held = 0;
+function readBody(req, limit, { stranger = false } = {}) {
   return new Promise((resolve, reject) => {
-    const parts = [];
-    let size = 0;
+    let parts = [], size = 0;
+    const release = () => { if (stranger) held -= size; size = 0; parts = []; clearTimeout(timer); };
+    const refuse = (status, message) => { release(); req.removeAllListeners("data"); req.pause(); reject(new HttpError(status, message)); };
+    const timer = stranger && setTimeout(() => refuse(408, "The message took too long"), 30_000);
     req.on("data", (c) => {
       size += c.length;
-      if (size > limit) { reject(new HttpError(413, "Request is too large")); req.pause(); } else parts.push(c);
+      if (stranger) held += c.length;
+      if (size > limit) refuse(413, "Request is too large");
+      else if (stranger && held > ROOM) refuse(503, "Too many large messages at once. Try again in a minute.");
+      else parts.push(c);
     });
-    req.on("end", () => resolve(Buffer.concat(parts))).on("error", reject);
+    req.on("end", () => { const all = Buffer.concat(parts); release(); resolve(all); }).on("error", (e) => { release(); reject(e); }).on("close", release);
   });
 }
 
 // ---- sign-in ----
-// Caddy, the only way in from outside, replaces X-Forwarded-For with the real address.
-const clientIp = (req) => String(req.headers["x-forwarded-for"] ?? req.socket.remoteAddress).split(",").at(-1).trim();
 const isHttps = (req) => req.headers["x-forwarded-proto"] === "https";
 const cookieName = (req) => (isHttps(req) ? "__Host-deckhand" : "deckhand");
 
@@ -66,7 +73,8 @@ function guard(key, limit = 8) {
   else if (f?.count >= limit) throw new HttpError(429, "Too many attempts. Try again in 15 minutes.");
 }
 function failed(key) {
-  if (failures.size > 5000) failures.clear();
+  // Never emptied as a whole: whoever fills it on purpose would start again from zero.
+  if (failures.size >= 5000) for (const [k, f] of failures) if (f.until < Date.now() || failures.size >= 5000) failures.delete(k);
   failures.set(key, { count: (failures.get(key)?.count ?? 0) + 1, until: Date.now() + 15 * 60_000 });
 }
 
@@ -398,8 +406,8 @@ const routes = [
 /** Part of the address that starts a deployment. Made from the webhook secret, which cannot be found out from it. */
 const deployKey = (a) => crypto.createHmac("sha256", unseal(a.hook_secret)).update("deploy address").digest("hex").slice(0, 40);
 /** For CI jobs and scripts. Only POST: chat programs and browsers open addresses by themselves, to show a preview. */
-function deployHook(req, res, id, key, url) {
-  const from = `deploy:${clientIp(req)}`;
+async function deployHook(req, res, id, key, url) {
+  const from = `deploy:${await visitor(req)}`;
   guard(from, 20);
   const app = get("SELECT * FROM app WHERE id = ?", id);
   if (!app || !same(key, deployKey(app))) { failed(from); throw new HttpError(401, "This deploy address is not valid"); }
@@ -408,14 +416,14 @@ function deployHook(req, res, id, key, url) {
 }
 
 async function webhook(req, res, id) {
-  const key = `hook:${id}:${clientIp(req)}`;
+  const app = get("SELECT * FROM app WHERE id = ?", id), key = `hook:${id}:${await visitor(req)}`;
+  if (!app) throw new HttpError(401, "Signature is not valid");
   guard(key, 20);
-  const body = await readBody(req, 25_000_000);
-  const app = get("SELECT * FROM app WHERE id = ?", id);
+  const body = await readBody(req, 25_000_000, { stranger: true });
   const gitlab = req.headers["x-gitlab-event"];
   const given = String(req.headers[gitlab ? "x-gitlab-token" : "x-hub-signature-256"] ?? "");
-  const expected = app && gitlab ? unseal(app.hook_secret) : app && `sha256=${crypto.createHmac("sha256", unseal(app.hook_secret)).update(body).digest("hex")}`;
-  if (!app || !same(given, expected)) { failed(key); throw new HttpError(401, "Signature is not valid"); }
+  const expected = gitlab ? unseal(app.hook_secret) : `sha256=${crypto.createHmac("sha256", unseal(app.hook_secret)).update(body).digest("hex")}`;
+  if (!same(given, expected)) { failed(key); throw new HttpError(401, "Signature is not valid"); }
   const skip = (message) => send(res, 200, { message });
   if (req.headers["x-github-event"] === "ping") return skip("pong");
   if ((gitlab ?? req.headers["x-github-event"]) !== (gitlab ? "Push Hook" : "push")) return skip("Only push events deploy");
@@ -454,24 +462,29 @@ async function handle(req, res) {
   if (!url.pathname.startsWith("/api/")) throw new HttpError(404, "Not found");
 
   let body = {};
+  const signIn = req.method === "POST" && ["/api/setup", "/api/login"].includes(url.pathname);
   if (req.method === "POST") {
     if (!sameOrigin(req)) throw new HttpError(403, "Request came from another site");
-    try { body = JSON.parse((await readBody(req, 1_000_000)).toString() || "{}"); } catch (e) { throw e.status ? e : new HttpError(400, "Request is not valid JSON"); }
+    if (!signIn && !signedIn(req)) throw new HttpError(401, "Sign in first");
+    try { body = JSON.parse((await readBody(req, signIn ? 10_000 : 1_000_000, { stranger: signIn })).toString() || "{}"); } catch (e) { throw e.status ? e : new HttpError(400, "Request is not valid JSON"); }
     if (!body || typeof body !== "object") throw new HttpError(400, "Request is not valid");
   }
 
   if (url.pathname === "/api/me") { const u = signedIn(req); return send(res, 200, { signedIn: !!u, setup: needsSetup(), user: u && { id: u.id, name: u.name, role: u.role } }); }
-  if (req.method === "POST" && (url.pathname === "/api/setup" || url.pathname === "/api/login")) {
-    const key = `login:${clientIp(req)}`;
+  if (signIn) {
+    // Counted per visitor and name, and per visitor. Only the first starts again after signing in: a user must not get new attempts at another user's password that way.
+    const from = `login:${await visitor(req)}`, key = `${from} ${String(body.name || "admin").trim().toLowerCase().slice(0, 80)}`;
+    const wrong = () => { failed(from); failed(key); };
+    guard(from, 30);
     guard(key);
     let user;
     if (url.pathname === "/api/setup") {
       if (!needsSetup()) throw new HttpError(409, "The panel is already set up");
-      if (!process.env.SETUP_CODE || !same(body.code ?? "", process.env.SETUP_CODE)) { failed(key); throw new HttpError(401, "Setup code is not right"); }
+      if (!process.env.SETUP_CODE || !same(body.code ?? "", process.env.SETUP_CODE)) { wrong(); throw new HttpError(401, "Setup code is not right"); }
       user = setUp(body.name, body.password);
     } else {
       user = signInAs(body.name, body.password)?.id;
-      if (!user) { failed(key); throw new HttpError(401, "Name or password is not right"); }
+      if (!user) { wrong(); throw new HttpError(401, "Name or password is not right"); }
     }
     failures.delete(key);
     return send(res, 200, {}, startSession(req, user));
@@ -482,7 +495,13 @@ async function handle(req, res) {
     run("DELETE FROM session WHERE id = ?", sessionId(req));
     return send(res, 200, {});
   }
-  if (req.method === "POST" && url.pathname === "/api/password") { changeOwnPassword(me, body, sessionId(req)); return send(res, 200, {}); }
+  if (req.method === "POST" && url.pathname === "/api/password") {
+    const key = `password:${me.id}`;
+    guard(key);
+    try { changeOwnPassword(me, body, sessionId(req)); } catch (e) { failed(key); throw e; }
+    failures.delete(key);
+    return send(res, 200, {});
+  }
   allow(me, req.method, url.pathname);
   if (req.method === "GET" && url.pathname === "/api/events") return subscribe(res, () => signedIn(req));
   const file = req.method === "GET" && /^\/api\/jobs\/(\d+)\/file$/.exec(url.pathname);
@@ -508,7 +527,7 @@ const server = http.createServer((req, res) => {
   handle(req, res).catch((e) => {
     const status = e.status ?? (e instanceof UserError ? 400 : 500);
     if (status === 500) console.error(req.method, req.url.split("?")[0], e);
-    if (!res.headersSent) send(res, status, { error: e.message }, status === 413 ? { connection: "close" } : {});
+    if (!res.headersSent) send(res, status, { error: e.message }, [408, 413, 503].includes(status) ? { connection: "close" } : {});
   });
 });
 

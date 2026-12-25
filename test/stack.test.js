@@ -59,3 +59,17 @@ test("a new app gets the values the panel can know", async () => {
   assert.deepEqual(firstValues(text, { DB_PASSWORD: "mine", APP_ORIGIN: "", JWT_SECRET: "x" }, "b.test"), { APP_ORIGIN: "https://b.test" });
   assert.deepEqual(firstValues("image: node\n${DB_PASSWORD:?}", {}, ""), {}, "the password of a database elsewhere is not made up");
 });
+test("what lies in a folder that a service may change is mounted from a copy", () => {
+  for (const d of ["site/conf", "other"]) fs.mkdirSync(path.join(root, d), { recursive: true });
+  for (const f of ["site/index.html", "site/conf/a", "other/b"]) fs.writeFileSync(path.join(root, f), "x");
+  fs.symlinkSync("site/conf", path.join(root, "alias"));
+  const bind = (source, read_only) => ({ type: "bind", source: path.join(root, source), target: `/${source}`, read_only });
+  const at = (p, n) => p.file.services[n].volumes.map((v) => v.source);
+  const p = go({ web: { ...web, volumes: [bind("site"), bind("other")] }, b: { image: "b", volumes: [bind("site/conf"), bind("alias", true), bind("site")] } }, { configs: { c: { file: path.join(root, "site/index.html") }, d: { file: path.join(root, "nginx.conf") } } });
+  assert.deepEqual(at(p, "web"), ["/host/7/9/site", "/host/7/9/other"]);
+  assert.deepEqual(at(p, "b"), ["/host/7/9-own/0", "/host/7/9-own/0", "/host/7/9/site"], "also through a link, and one copy for all who use it");
+  assert.equal(p.file.configs.c.file, "/host/7/9-own/1"); assert.equal(p.file.configs.d.file, "/host/7/9/nginx.conf");
+  assert.deepEqual(p.own.map((x) => path.relative(root, x)), ["site/conf", "site/index.html"]); assert.match(p.notes.join(), /site\/conf is inside a folder/);
+  const safe = go({ web: { ...web, volumes: [bind("site", true)] }, b: { image: "b", volumes: [bind("site/conf", true)] } });
+  assert.deepEqual(safe.own, []); assert.deepEqual(at(safe, "b"), ["/host/7/9/site/conf"]);
+});

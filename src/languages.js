@@ -4,7 +4,13 @@ import path from "node:path";
 import { UserError } from "./util.js";
 
 export const has = (dir, f) => fs.existsSync(path.join(dir, f));
-export const read = (dir, f) => { try { return fs.readFileSync(path.join(dir, f), "utf8"); } catch { return ""; } };
+/** Only a normal file of a normal size: a link to something like /dev/zero would never end. */
+export const read = (dir, f) => {
+  try {
+    const file = fs.realpathSync(path.join(dir, f)), s = fs.statSync(file);
+    return s.isFile() && s.size <= 5_000_000 && !/^\/(proc|sys|dev)\//.test(file) ? fs.readFileSync(file, "utf8") : "";
+  } catch { return ""; }
+};
 const list = (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
 const APT = (...names) => `RUN apt-get update && apt-get install -y --no-install-recommends ${names.join(" ")} && rm -rf /var/lib/apt/lists/*\n`;
 
