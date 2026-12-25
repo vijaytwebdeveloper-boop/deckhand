@@ -1,7 +1,38 @@
 # Deckhand
 
-A small deploy panel, modelled on [Coolify](https://github.com/coollabsio/coolify). Give it a Git repository or a Docker image;
-it builds, checks, puts it on your domain with HTTPS, and redeploys on every push.
+**A light, self-hosted deploy panel for small servers.** Give it a Git repository, a Docker Compose file or a Docker image;
+it builds, checks, puts it on your domain with HTTPS, and redeploys on every push. Modelled on [Coolify](https://github.com/coollabsio/coolify), written from scratch.
+
+![The dashboard with all apps](docs/dashboard.png)
+
+## Install in one line
+
+On a Linux server (64-bit) with ports 80 and 443 free:
+
+    curl -fsSL https://raw.githubusercontent.com/vijaytwebdeveloper-boop/deckhand/main/get.sh | sudo bash
+
+It installs Docker if there is none, puts Deckhand in `/opt/deckhand`, gives the panel a free `sslip.io` address with HTTPS and prints a setup code.
+With your own domain: `… | sudo bash -s -- panel.example.com`. Run the same command again to update; apps and data stay.
+
+> [!WARNING]
+> Deckhand is young and has not had an independent security review. Whoever can sign in as admin controls the server: use a long password, and try it on a spare server first.
+
+## What it does
+
+- **Deploys** Node.js, Python, Go, PHP and static sites, Dockerfiles, Docker Compose files and ready images, after every push
+- **Keeps the old version running** until the new one passes its health check, and rolls back with one click
+- **HTTPS, domains and redirects**, with the DNS record to add shown on the page
+- **Backups** of PostgreSQL, MySQL and folders, on a schedule, also to S3-compatible storage
+- **Explains failed deployments**: the likely cause, what to do, and the lines of the log that show it
+- **Monitoring and visitor analytics** without an agent, several servers over SSH, and users with three roles
+
+| Every deployment, with one-click rollback | Apps on a canvas |
+|---|---|
+| ![Deployments of an app](docs/app.png) | ![The canvas](docs/canvas.png) |
+| **Errors, explained** | **Dark theme** |
+| ![Failed deployments with their cause](docs/errors.png) | ![The dashboard in the dark theme](docs/dark.png) |
+
+## Small on purpose
 
 | | Coolify | Deckhand |
 |---|---|---|
@@ -11,15 +42,13 @@ it builds, checks, puts it on your domain with HTTPS, and redeploys on every pus
 
 The panel itself used 28 MB of memory after starting and 33 MB after 1000 requests (`npm run measure`, on Windows; Caddy and Docker come on top).
 
-`upstream/` is the original Coolify source, kept only for reading. It is not used and not in git; delete it whenever you like.
-
-## Install
+## Install by hand
 
 A Linux server (64-bit) with ports 80 and 443 free. Building a Next.js app needs about 2 GB of memory, or swap. 20 GB of disk is comfortable;
 with less than 3 GB free, the build cache is removed before each build.
 
 1. Point a domain for the panel at the server, for example `panel.example.com`.
-2. Copy this folder there (without `upstream/`), for example through a private Git repository.
+2. Copy this folder there: `git clone https://github.com/vijaytwebdeveloper-boop/deckhand`.
 3. In the folder on the server:
 
        sudo bash install.sh panel.example.com
@@ -225,3 +254,9 @@ Coolify's service catalogue, preview deployments for pull requests, private imag
 `src/deploy.js` queue, build, rollout, recovery · `src/buildplan.js`, `src/languages.js` build detection · `src/stack.js` Docker Compose · `src/servers.js`, `src/where.js` other servers · `src/users.js` · `src/env.js` variables · `src/proxy.js` Caddy · `src/metrics.js` monitoring · `src/traffic.js` analytics · `src/domains.js` DNS and certificate checks · `src/sources.js` GitHub, GitLab, Gitea · `src/jobs.js` backups and commands · `src/s3.js` · `src/cron.js` ·
 `src/notify.js` messages · `src/diagnose.js` error causes · `src/live.js`, `src/watch.js` live updates · `src/server.js` API, sign-in, webhook ·
 `public/` interface · `test/fake/` the pretend Docker
+
+## Contributing and license
+
+Issues and pull requests are welcome; run `npm test` first. Please report a security problem privately through the Security tab, not as an issue.
+
+Deckhand is under the [MIT License](LICENSE). The font Geist Sans in `public/` has its own license, the SIL Open Font License 1.1.
